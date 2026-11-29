@@ -20,12 +20,13 @@ from filecatalog.ui.dialogs.prompt_editor_dialog import PromptEditorDialog
 from filecatalog.ui.dialogs.reconnect_dialog import ReconnectSourcesDialog
 from filecatalog.ui.dialogs.rules_ai_dialog import RulesAIDialog
 from filecatalog.ui.dialogs.sources_dialog import SourcesDialog
-from filecatalog.ui.main_window import MainWindow
+from filecatalog.ui.main_window import MainWindow, load_recent_catalogs
 
 
 def test_main_window_browse_search_and_nonblocking_note_save_during_slow_scan(
-    make_catalog, qtbot
+    make_catalog, qtbot, tmp_path: Path, monkeypatch
 ):
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
     src, cat, cfg = make_catalog("uitest")
     (src / "alpha.txt").write_text("Alpha budget document", encoding="utf-8")
     (src / "sub").mkdir()
@@ -205,3 +206,48 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
         assert saved_cfg.provider == "openai"
         assert saved_cfg.model == "gpt-4o-mini"
         d_ai.close()
+
+
+def test_recent_catalogs_dropdown_mru_switch_missing_and_clear(
+    make_catalog, qtbot, tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
+    src1, cat1, _ = make_catalog("cat_one")
+    src2, cat2, _ = make_catalog("cat_two")
+    (src1 / "one.txt").write_text("one", encoding="utf-8")
+    (src2 / "two.txt").write_text("two", encoding="utf-8")
+    ScanEngine(cat1).run_scan(no_ai=True, export_html=False)
+    ScanEngine(cat2).run_scan(no_ai=True, export_html=False)
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    assert win.recent_btn.menu() is win.recent_menu
+    assert [a.text() for a in win.recent_menu.actions()] == ["(No recent catalogs)"]
+
+    # Open cat1 then cat2 -> MRU order is [cat2, cat1]
+    assert win.open_catalog(cat1) is True
+    assert win.open_catalog(cat2) is True
+    recents = load_recent_catalogs()
+    assert [Path(r["path"]) for r in recents] == [cat2.resolve(), cat1.resolve()]
+
+    # Triggering cat1 from the dropdown switches back to cat1 and promotes it to top
+    cat1_action = next(
+        a for a in win.recent_menu.actions() if a.data() and Path(a.data()) == cat1.resolve()
+    )
+    cat1_action.trigger()
+    assert win.catalog_dir == cat1.resolve()
+    assert [Path(r["path"]) for r in load_recent_catalogs()] == [cat1.resolve(), cat2.resolve()]
+
+    # Missing catalog is warned and removed from recent list
+    (cat2 / "catalog.json").unlink()
+    with mock.patch("filecatalog.ui.main_window.QMessageBox.warning") as mock_warn:
+        assert win._open_recent_catalog(str(cat2)) is False
+        assert mock_warn.called
+    assert [Path(r["path"]) for r in load_recent_catalogs()] == [cat1.resolve()]
+
+    # Clear recent catalogs empties list and restores placeholder
+    clear_act = next(a for a in win.recent_menu.actions() if a.text() == "Clear Recent Catalogs")
+    clear_act.trigger()
+    assert load_recent_catalogs() == []
+    assert [a.text() for a in win.recent_menu.actions()] == ["(No recent catalogs)"]
+    win.close()

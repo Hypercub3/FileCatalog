@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import html
+import json
 import os
 import re
 import sys
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QTableView,
     QTextBrowser,
     QToolBar,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -41,10 +44,12 @@ from PySide6.QtWidgets import (
 )
 
 from filecatalog import __app_name__, __version__
+from filecatalog.ai.secrets import app_data_dir
 from filecatalog.cli import create_watcher_launcher
 from filecatalog.config import (
     CatalogConfig,
     ConfigError,
+    atomic_write_json,
     load_config,
     make_source_config,
     proposed_title,
@@ -99,6 +104,70 @@ def _format_provenance(entry: EntryRecord) -> str:
         tag = " / ".join(parts) if parts else "AI"
         return f"{tag} (reused from {entry.reused_from_path})" if entry.description_source == "reused" and entry.reused_from_path else tag
     return "Metadata only"
+
+
+MAX_RECENT_CATALOGS = 15
+
+
+def recent_catalogs_path() -> Path:
+    return app_data_dir() / "recent-catalogs.json"
+
+
+def load_recent_catalogs() -> list[dict[str, str]]:
+    p = recent_catalogs_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data:
+        if isinstance(item, str):
+            raw_path, raw_title = item.strip(), ""
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path", "")).strip()
+            raw_title = str(item.get("title", "")).strip()
+        else:
+            continue
+        if not raw_path:
+            continue
+        norm_key = os.path.normcase(raw_path)
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        out.append({"path": raw_path, "title": raw_title})
+        if len(out) >= MAX_RECENT_CATALOGS:
+            break
+    return out
+
+
+def record_recent_catalog(catalog_dir: str | Path, title: str = "") -> list[dict[str, str]]:
+    norm_path = str(normalize_abs_path(catalog_dir))
+    norm_key = os.path.normcase(norm_path)
+    items = [
+        item for item in load_recent_catalogs() if os.path.normcase(item["path"]) != norm_key
+    ]
+    items.insert(0, {"path": norm_path, "title": (title or "").strip()})
+    items = items[:MAX_RECENT_CATALOGS]
+    atomic_write_json(recent_catalogs_path(), items)
+    return items
+
+
+def remove_recent_catalog(catalog_dir: str | Path) -> list[dict[str, str]]:
+    norm_key = os.path.normcase(str(normalize_abs_path(catalog_dir)))
+    items = [
+        item for item in load_recent_catalogs() if os.path.normcase(item["path"]) != norm_key
+    ]
+    atomic_write_json(recent_catalogs_path(), items)
+    return items
+
+
+def clear_recent_catalogs() -> None:
+    atomic_write_json(recent_catalogs_path(), [])
 
 
 class MainWindow(QMainWindow):
@@ -158,9 +227,13 @@ class MainWindow(QMainWindow):
         self.act_launcher = QAction("Create &Watcher Launcher (.cmd)", self)
         self.act_launcher.triggered.connect(self.create_launcher_action)
 
+        self.recent_menu = QMenu("Recent Catalogs", self)
+
+        m_file.addAction(self.act_new)
+        m_file.addAction(self.act_open)
+        m_file.addMenu(self.recent_menu)
+        m_file.addSeparator()
         for a in (
-            self.act_new,
-            self.act_open,
             self.act_sources,
             self.act_reconnect,
             self.act_export,
@@ -203,9 +276,17 @@ class MainWindow(QMainWindow):
         tb = QToolBar("Main Toolbar", self)
         tb.setMovable(False)
         self.addToolBar(tb)
+        tb.addAction(self.act_new)
+        tb.addAction(self.act_open)
+
+        self.recent_btn = QToolButton(tb)
+        self.recent_btn.setText("Recent Catalogs")
+        self.recent_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.recent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.recent_btn.setMenu(self.recent_menu)
+        tb.addWidget(self.recent_btn)
+
         for a in (
-            self.act_new,
-            self.act_open,
             self.act_scan,
             self.act_cancel,
             self.act_sources,
@@ -214,6 +295,8 @@ class MainWindow(QMainWindow):
             self.act_open_html,
         ):
             tb.addAction(a)
+
+        self._rebuild_recent_catalogs_menu()
 
     def _build_central_ui(self) -> None:
         central = QWidget(self)
@@ -443,8 +526,66 @@ class MainWindow(QMainWindow):
         self._set_catalog_actions_enabled(True)
         self._update_unresolved_banner()
         self.reload_from_db()
+        record_recent_catalog(cat_abs, cfg.title)
+        self._rebuild_recent_catalogs_menu()
         self.statusBar().showMessage(f"Opened catalog: {cat_abs}")
         return True
+
+    def _rebuild_recent_catalogs_menu(self) -> None:
+        self.recent_menu.clear()
+        items = load_recent_catalogs()
+        if not items:
+            empty_act = QAction("(No recent catalogs)", self.recent_menu)
+            empty_act.setEnabled(False)
+            self.recent_menu.addAction(empty_act)
+            return
+
+        active_key = (
+            os.path.normcase(str(self.catalog_dir)) if self.catalog_dir is not None else ""
+        )
+        for item in items:
+            p = item["path"]
+            title = item.get("title", "").strip()
+            label = f"{title} — {p}" if title else p
+            act = QAction(label.replace("&", "&&"), self.recent_menu)
+            act.setData(p)
+            act.setToolTip(p)
+            if active_key and os.path.normcase(p) == active_key:
+                act.setCheckable(True)
+                act.setChecked(True)
+            act.triggered.connect(
+                lambda _checked=False, path_str=p: self._open_recent_catalog(path_str)
+            )
+            self.recent_menu.addAction(act)
+
+        self.recent_menu.addSeparator()
+        clear_act = QAction("Clear Recent Catalogs", self.recent_menu)
+        clear_act.triggered.connect(self._clear_recent_catalogs)
+        self.recent_menu.addAction(clear_act)
+
+    def _open_recent_catalog(self, path_str: str) -> bool:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Job In Progress",
+                "Wait for or cancel the current scan job before switching catalogs.",
+            )
+            return False
+        cat_path = Path(path_str)
+        if not cat_path.is_dir() or not (cat_path / "catalog.json").is_file():
+            remove_recent_catalog(cat_path)
+            self._rebuild_recent_catalogs_menu()
+            QMessageBox.warning(
+                self,
+                "Catalog Not Found",
+                f"The catalog at:\n{cat_path}\ncould not be found and was removed from Recent Catalogs.",
+            )
+            return False
+        return self.open_catalog(cat_path)
+
+    def _clear_recent_catalogs(self) -> None:
+        clear_recent_catalogs()
+        self._rebuild_recent_catalogs_menu()
 
     def _update_unresolved_banner(self) -> None:
         if not self.cfg:
@@ -903,6 +1044,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = load_config(self.catalog_dir)
             self.setWindowTitle(f"{self.cfg.title} — {__app_name__} {__version__}")
+            record_recent_catalog(self.catalog_dir, self.cfg.title)
+            self._rebuild_recent_catalogs_menu()
 
     def open_moves_dialog(self) -> None:
         if self.catalog_dir is None or self.cfg is None:
