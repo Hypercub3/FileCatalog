@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from unittest import mock
 
+from PySide6.QtCore import QRect
+
 from filecatalog.config import load_config
 from filecatalog.db.connection import connect
 from filecatalog.db.repository import CatalogRepository
@@ -156,6 +158,16 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
         assert d_ai.provider_combo.currentText() == "OpenRouter"
         assert d_ai.provider_combo.currentData() == "openrouter"
         assert not hasattr(d_ai, "model_filter_edit")
+
+        # Verify auto-sizing fits content horizontally on standard screens and clamps on small screens
+        d_ai._fit_to_content_and_screen(available_geometry=QRect(0, 0, 1920, 1080))
+        assert d_ai.width() >= d_ai._body.sizeHint().width()
+        assert d_ai.width() <= int(1920 * 0.92)
+        assert d_ai.height() <= int(1080 * 0.90)
+
+        d_ai._fit_to_content_and_screen(available_geometry=QRect(0, 0, 800, 600))
+        assert d_ai.width() <= int(800 * 0.92)
+        assert d_ai.height() <= int(600 * 0.90)
 
         # Test combined searchable model dropdown with space = AND filtering
         d_ai.model_combo.set_models(

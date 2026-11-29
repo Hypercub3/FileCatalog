@@ -8,11 +8,13 @@ from typing import Optional
 
 from PySide6.QtCore import (
     QModelIndex,
+    QRect,
     QSortFilterProxyModel,
     QStringListModel,
     Qt,
     QTimer,
 )
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -133,6 +136,10 @@ class SearchableModelComboBox(QComboBox):
 
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.setMinimumContentsLength(28)
         self.setModel(self._proxy_model)
 
         comp = QCompleter(self._proxy_model, self)
@@ -247,23 +254,33 @@ class RulesAIDialog(QDialog):
         self._disc_worker: Optional[ModelDiscoveryWorker] = None
 
         self.setWindowTitle("Rules & AI Settings")
-        self.resize(700, 680)
+        self._initial_size_applied = False
 
         outer = QVBoxLayout(self)
+        self._outer_layout = outer
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll = scroll
         body = QWidget()
+        self._body = body
         layout = QVBoxLayout(body)
 
         # --- General & Scan Rules ---
         rules_box = QGroupBox("Catalog & Scan Rules", body)
         rf = QFormLayout(rules_box)
+        rf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
         self.title_edit = QLineEdit(cfg.title, rules_box)
         rf.addRow("Catalog title:", self.title_edit)
 
         self.ext_combo = QComboBox(rules_box)
         self.ext_combo.setEditable(True)
+        self.ext_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ext_combo.setMinimumContentsLength(24)
         for h in load_extension_history():
             self.ext_combo.addItem(h)
         self.ext_combo.setCurrentText(format_extension_list(cfg.extensions))
@@ -296,6 +313,7 @@ class RulesAIDialog(QDialog):
         # --- AI Provider & Model ---
         ai_box = QGroupBox("AI Enrichment & Credentials", body)
         af = QFormLayout(ai_box)
+        af.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
         self.provider_combo = QComboBox(ai_box)
         for p in sorted(SUPPORTED_PROVIDERS, key=lambda pid: provider_display_name(pid).lower()):
@@ -384,6 +402,7 @@ class RulesAIDialog(QDialog):
         # --- Moves & Watcher ---
         mv_box = QGroupBox("Move Detection & Watcher", body)
         mf = QFormLayout(mv_box)
+        mf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
         self.move_mode_combo = QComboBox(mv_box)
         for m in SUPPORTED_MOVE_MODES:
@@ -416,6 +435,7 @@ class RulesAIDialog(QDialog):
         )
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
+        self._buttons = buttons
         outer.addWidget(buttons)
 
         # Debounce timer for key/provider changes
@@ -428,9 +448,62 @@ class RulesAIDialog(QDialog):
         self._update_prompt_summary()
         self._update_key_status()
         self._load_cached_models_into_combo()
+        self._fit_to_content_and_screen()
 
         # Async refresh on open (non-blocking)
         QTimer.singleShot(50, self._trigger_model_discovery)
+
+    def _active_screen_geometry(self) -> Optional[QRect]:
+        parent = self.parentWidget()
+        screen = (
+            (parent.screen() if parent is not None else None)
+            or self.screen()
+            or QGuiApplication.primaryScreen()
+        )
+        return screen.availableGeometry() if screen is not None else None
+
+    def _fit_to_content_and_screen(self, *, available_geometry: Optional[QRect] = None) -> None:
+        """Resize dialog to fit all controls without horizontal clipping, scaled to screen bounds."""
+        if self._body.layout() is not None:
+            self._body.layout().activate()
+        self._outer_layout.activate()
+
+        content_hint = self._body.sizeHint()
+        margins = self._outer_layout.contentsMargins()
+        spacing = max(0, self._outer_layout.spacing())
+        frame = self._scroll.frameWidth() * 2
+        btn_h = self._buttons.sizeHint().height()
+
+        avail = available_geometry if available_geometry is not None else self._active_screen_geometry()
+        ideal_h = content_hint.height() + btn_h + margins.top() + margins.bottom() + spacing + frame + 4
+
+        max_w = int(avail.width() * 0.92) if avail is not None and avail.isValid() else None
+        max_h = int(avail.height() * 0.90) if avail is not None and avail.isValid() else None
+
+        needs_vscroll = max_h is not None and ideal_h > max_h
+        vbar_w = (
+            self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 4
+            if needs_vscroll
+            else 0
+        )
+        ideal_w = content_hint.width() + margins.left() + margins.right() + frame + vbar_w + 4
+
+        target_w = min(ideal_w, max_w) if max_w is not None else ideal_w
+        target_h = min(ideal_h, max_h) if max_h is not None else ideal_h
+        self.resize(max(1, target_w), max(1, target_h))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_size_applied:
+            self._initial_size_applied = True
+            self._fit_to_content_and_screen()
+            avail = self._active_screen_geometry()
+            if avail is not None and avail.isValid():
+                geo = self.frameGeometry()
+                if geo.right() > avail.right() or geo.bottom() > avail.bottom() or geo.left() < avail.left() or geo.top() < avail.top():
+                    x = max(avail.left(), min(geo.left(), avail.right() - geo.width()))
+                    y = max(avail.top(), min(geo.top(), avail.bottom() - geo.height()))
+                    self.move(x, y)
 
     def _on_category_toggled(self) -> None:
         if self.all_ext_cb.isChecked():
