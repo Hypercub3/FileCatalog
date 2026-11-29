@@ -1,0 +1,149 @@
+"""Phase 4 pytest-qt smoke tests: MainWindow, search highlighting, non-blocking note save
+during a simulated slow scan, and all modal dialogs."""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+from filecatalog.config import load_config
+from filecatalog.db.connection import connect
+from filecatalog.db.repository import CatalogRepository
+from filecatalog.scanner.engine import ScanEngine
+from filecatalog.ui.dialogs.moves_dialog import MovesDialog
+from filecatalog.ui.dialogs.preflight_dialog import PreflightRegenerateDialog
+from filecatalog.ui.dialogs.prompt_editor_dialog import PromptEditorDialog
+from filecatalog.ui.dialogs.reconnect_dialog import ReconnectSourcesDialog
+from filecatalog.ui.dialogs.rules_ai_dialog import RulesAIDialog
+from filecatalog.ui.dialogs.sources_dialog import SourcesDialog
+from filecatalog.ui.main_window import MainWindow
+
+
+def test_main_window_browse_search_and_nonblocking_note_save_during_slow_scan(
+    make_catalog, qtbot
+):
+    src, cat, cfg = make_catalog("uitest")
+    (src / "alpha.txt").write_text("Alpha budget document", encoding="utf-8")
+    (src / "sub").mkdir()
+    (src / "sub" / "beta.md").write_text("# Beta Architecture", encoding="utf-8")
+
+    # Initial offline scan
+    ScanEngine(cat).run_scan(no_ai=True, export_html=True)
+
+    win = MainWindow(catalog_dir=cat)
+    qtbot.addWidget(win)
+    win.show()
+
+    assert win.table_model.rowCount() == 2
+
+    # Instant search + #fff2ad highlight in inspector
+    win.search_edit.setText("beta")
+    assert win.table_model.rowCount() == 1
+    win.table_view.selectRow(0)
+    qtbot.wait(50)
+    assert "#fff2ad" in win.insp_title.text()
+
+    # Clear search, select alpha.txt
+    win.search_edit.clear()
+    assert win.table_model.rowCount() == 2
+    alpha_row = next(
+        r
+        for r in range(win.table_model.rowCount())
+        if win.table_model.entry_at(r).rel_path_display == "alpha.txt"
+    )
+    win.table_view.selectRow(alpha_row)
+    qtbot.wait(50)
+    alpha_id = win._current_entry_id
+    assert alpha_id is not None
+
+    # Simulate a slow background scan (blocks inside Phase 1 walk_source on an Event)
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    from filecatalog.scanner import engine as engine_mod
+
+    real_walk = engine_mod.walk_source
+
+    def slow_walk(*args, **kwargs):
+        scan_entered.set()
+        release_scan.wait(timeout=5.0)
+        return real_walk(*args, **kwargs)
+
+    with mock.patch.object(engine_mod, "walk_source", side_effect=slow_walk):
+        win.start_scan(deep=False, no_ai=True)
+        assert scan_entered.wait(timeout=3.0), "Background scan never started"
+
+        # Save a note WHILE the background scan is actively running!
+        win.note_edit.setPlainText("Saved non-blocking during slow scan!")
+        t0 = time.monotonic()
+        ok = win.save_current_note()
+        elapsed = time.monotonic() - t0
+        assert ok is True
+        assert elapsed < 1.0  # Instant WAL write, never blocked by slow scan!
+
+        # Verify DB immediately has the note before scan finishes
+        conn = connect(cat)
+        try:
+            assert CatalogRepository(conn).get_entry(alpha_id).note == "Saved non-blocking during slow scan!"
+        finally:
+            conn.close()
+
+        # Now let scan finish and verify note is preserved after Phase 3 commit!
+        release_scan.set()
+        qtbot.waitUntil(lambda: win._scan_worker is None, timeout=8000)
+
+    conn = connect(cat)
+    try:
+        assert CatalogRepository(conn).get_entry(alpha_id).note == "Saved non-blocking during slow scan!"
+    finally:
+        conn.close()
+
+    win.close()
+
+
+def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
+    src, cat, cfg = make_catalog("dlgtest")
+    (src / "sample.txt").write_text("hello", encoding="utf-8")
+    ScanEngine(cat).run_scan(no_ai=True, export_html=False)
+    cfg = load_config(cat)
+
+    # 1. PreflightRegenerateDialog
+    d_pre = PreflightRegenerateDialog(
+        target_count=12,
+        estimated_sample_chars=48000,
+        provider="openrouter",
+        model="openai/gpt-4o-mini",
+    )
+    qtbot.addWidget(d_pre)
+    assert "12" in d_pre.count_label.text()
+    assert "48,000" in d_pre.chars_label.text()
+    assert d_pre.provider_label.text() == "openrouter"
+
+    # 2. PromptEditorDialog
+    d_prompt = PromptEditorDialog(instructions="Custom prompt", prompt_title="My Preset")
+    qtbot.addWidget(d_prompt)
+    assert d_prompt.result_values() == ("Custom prompt", "My Preset")
+
+    # 3. SourcesDialog
+    d_src = SourcesDialog(cat, cfg)
+    qtbot.addWidget(d_src)
+    assert d_src.list_widget.count() == 1
+
+    # 4. ReconnectSourcesDialog
+    d_rec = ReconnectSourcesDialog(cat, cfg)
+    qtbot.addWidget(d_rec)
+    assert len(d_rec._edits) == 1
+
+    # 5. MovesDialog
+    d_mov = MovesDialog(cat, cfg)
+    qtbot.addWidget(d_mov)
+    assert d_mov.tabs.count() == 2
+
+    # 6. RulesAIDialog (prevent outbound network in smoke test)
+    with mock.patch.object(RulesAIDialog, "_trigger_model_discovery", lambda self: None):
+        d_ai = RulesAIDialog(cat, cfg)
+        qtbot.addWidget(d_ai)
+        assert d_ai.provider_combo.currentText() == "openrouter"
+        d_ai.close()

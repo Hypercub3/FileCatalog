@@ -1,0 +1,1 @@
+"""Scanner subsystem for FileCatalog."""

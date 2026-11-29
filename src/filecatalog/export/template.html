@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__PAGE_TITLE__</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --border: #dcdfe6;
+    --text: #1c2026;
+    --muted: #5c6675;
+    --accent: #1d5fd6;
+    --accent-soft: #e8f0fe;
+    --mark: #fff2ad;
+    --badge-present: #e6f4ea;
+    --badge-present-fg: #137333;
+    --badge-missing: #fce8e6;
+    --badge-missing-fg: #a50e0e;
+    --badge-excluded: #fef7e0;
+    --badge-excluded-fg: #8f5c00;
+    --badge-removed: #eceff1;
+    --badge-removed-fg: #455a64;
+    --row-hover: #f0f4fa;
+    --row-sel: #dce9fc;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151a;
+      --panel: #1a1f27;
+      --border: #2e3644;
+      --text: #e6eaf0;
+      --muted: #9aa5b5;
+      --accent: #6ea8fe;
+      --accent-soft: #1f2d45;
+      --mark: #fff2ad;
+      --badge-present: #13311e;
+      --badge-present-fg: #81c995;
+      --badge-missing: #3c1616;
+      --badge-missing-fg: #f28b82;
+      --badge-excluded: #3b2d10;
+      --badge-excluded-fg: #fdd663;
+      --badge-removed: #263238;
+      --badge-removed-fg: #b0bec5;
+      --row-hover: #212834;
+      --row-sel: #253856;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  mark.hl {
+    background: var(--mark);
+    color: #111;
+    padding: 0 2px;
+    border-radius: 2px;
+  }
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .title-block h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+  .title-block .meta {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  input[type="search"], select, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+  }
+  input[type="search"] { width: 260px; max-width: 100%; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  .layout {
+    display: grid;
+    grid-template-columns: 240px 1fr 420px;
+    gap: 12px;
+    padding: 12px;
+    align-items: start;
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 13px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .tree-pane {
+    max-height: calc(100vh - 100px);
+    overflow-y: auto;
+    position: sticky;
+    top: 12px;
+  }
+  .tree-list {
+    list-style: none;
+    margin: 0;
+    padding: 6px;
+  }
+  .tree-item {
+    padding: 5px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 13px;
+  }
+  .tree-item:hover { background: var(--row-hover); }
+  .tree-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .table-pane { min-width: 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    background: var(--bg);
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    cursor: pointer;
+    user-select: none;
+  }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--row-hover); }
+  tbody tr.selected { background: var(--row-sel); }
+  .path-cell { word-break: break-word; }
+  .excerpt {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .badge-present { background: var(--badge-present); color: var(--badge-present-fg); }
+  .badge-missing { background: var(--badge-missing); color: var(--badge-missing-fg); }
+  .badge-excluded { background: var(--badge-excluded); color: var(--badge-excluded-fg); }
+  .badge-source_removed { background: var(--badge-removed); color: var(--badge-removed-fg); }
+  .details-pane {
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 100px);
+    overflow-y: auto;
+  }
+  .details-body { padding: 12px 14px; }
+  .details-body h2 { margin: 0 0 6px 0; font-size: 15px; word-break: break-word; }
+  .details-section {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .details-section h3 {
+    margin: 0 0 6px 0;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .desc-text, .note-text { white-space: pre-wrap; word-break: break-word; }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    gap: 4px 8px;
+    font-size: 12px;
+  }
+  .kv-k { color: var(--muted); }
+  .kv-v { word-break: break-all; }
+  .action-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: center; }
+  .action-link {
+    display: inline-block;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 12px;
+  }
+  .rev-card, .rel-card {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    margin-bottom: 6px;
+    font-size: 12px;
+  }
+  .empty-state {
+    padding: 24px;
+    text-align: center;
+    color: var(--muted);
+  }
+  @media (max-width: 1100px) {
+    .layout {
+      grid-template-columns: 1fr;
+    }
+    .tree-pane, .details-pane {
+      position: static;
+      max-height: none;
+    }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-block">
+    <h1 id="catalog-title">File catalog</h1>
+    <div class="meta" id="catalog-meta"></div>
+  </div>
+  <div class="controls">
+    <input id="search-input" type="search" placeholder="Search paths, descriptions, notes, hashes…" aria-label="Search catalog">
+    <select id="status-filter" aria-label="Status filter">
+      <option value="present">Present</option>
+      <option value="all">All statuses</option>
+      <option value="missing">Missing</option>
+      <option value="excluded">Excluded</option>
+      <option value="source_removed">Source removed</option>
+    </select>
+    <select id="sort-select" aria-label="Sort order">
+      <option value="name_asc">Name (A-Z)</option>
+      <option value="name_desc">Name (Z-A)</option>
+      <option value="modified_desc">Modified (Newest)</option>
+      <option value="modified_asc">Modified (Oldest)</option>
+      <option value="size_desc">Size (Largest)</option>
+      <option value="size_asc">Size (Smallest)</option>
+    </select>
+    <label style="font-size:12px;display:flex;align-items:center;gap:4px;">
+      <input type="checkbox" id="subfolders-toggle" checked> Subfolders
+    </label>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="panel tree-pane">
+    <div class="panel-header"><span>Folders</span></div>
+    <ul id="folder-tree" class="tree-list"></ul>
+  </aside>
+
+  <section class="panel table-pane">
+    <div class="panel-header">
+      <span>Files</span>
+      <span id="result-count" style="font-weight:400;color:var(--muted);"></span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th data-sort="name">Path</th>
+            <th data-sort="type">Type</th>
+            <th data-sort="size">Size</th>
+            <th data-sort="modified">Modified</th>
+            <th data-sort="status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="entries-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <aside class="panel details-pane">
+    <div class="panel-header"><span>Details</span></div>
+    <div id="details-body" class="details-body">
+      <div class="empty-state">Select a file to inspect its description, notes, history, and related content.</div>
+    </div>
+  </aside>
+</main>
+
+<script id="catalog-data" type="application/json">__CATALOG_JSON__</script>
+<script>
+(function () {
+  "use strict";
+  const rawEl = document.getElementById("catalog-data");
+  const DATA = JSON.parse(rawEl.textContent || "{}");
+  const SOURCES = new Map((DATA.sources || []).map(s => [s.source_id, s]));
+  const ENTRIES = DATA.entries || [];
+  const RELATED = DATA.related || {};
+
+  let activeFolder = { sourceId: null, folder: "" };
+  let selectedEntryId = null;
+
+  const titleEl = document.getElementById("catalog-title");
+  const metaEl = document.getElementById("catalog-meta");
+  const searchEl = document.getElementById("search-input");
+  const statusEl = document.getElementById("status-filter");
+  const sortEl = document.getElementById("sort-select");
+  const subEl = document.getElementById("subfolders-toggle");
+  const treeEl = document.getElementById("folder-tree");
+  const tbodyEl = document.getElementById("entries-tbody");
+  const countEl = document.getElementById("result-count");
+  const detailsEl = document.getElementById("details-body");
+
+  titleEl.textContent = DATA.title || "File catalog";
+  metaEl.textContent = "Generated " + (DATA.generated_utc || "") + " • " + ENTRIES.length + " cataloged file(s)";
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function appendHighlighted(container, text, query) {
+    const str = String(text || "");
+    const q = (query || "").trim();
+    if (!q) {
+      container.appendChild(document.createTextNode(str));
+      return;
+    }
+    const lower = str.toLowerCase();
+    const ql = q.toLowerCase();
+    let idx = 0;
+    while (idx < str.length) {
+      const hit = lower.indexOf(ql, idx);
+      if (hit === -1) {
+        container.appendChild(document.createTextNode(str.slice(idx)));
+        break;
+      }
+      if (hit > idx) {
+        container.appendChild(document.createTextNode(str.slice(idx, hit)));
+      }
+      const mark = document.createElement("mark");
+      mark.className = "hl";
+      mark.textContent = str.slice(hit, hit + q.length);
+      container.appendChild(mark);
+      idx = hit + q.length;
+    }
+  }
+
+  function formatSize(bytes) {
+    if (bytes === null || bytes === undefined) return "—";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  }
+
+  function formatDate(iso) {
+    if (!iso) return "—";
+    return iso.replace("T", " ").replace(/\.\d+Z$/, " UTC").replace(/Z$/, " UTC");
+  }
+
+  function entryDir(relPath) {
+    const idx = relPath.lastIndexOf("/");
+    return idx === -1 ? "" : relPath.slice(0, idx);
+  }
+
+  function buildFolderTree() {
+    clearNode(treeEl);
+    const items = [{ label: "All Folders", sourceId: null, folder: "", depth: 0 }];
+    const foldersBySource = new Map();
+    for (const s of DATA.sources || []) {
+      foldersBySource.set(s.source_id, new Set());
+    }
+    for (const e of ENTRIES) {
+      if (!foldersBySource.has(e.source_id)) foldersBySource.set(e.source_id, new Set());
+      const parts = e.rel_path_display.split("/");
+      let acc = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        acc = acc ? acc + "/" + parts[i] : parts[i];
+        foldersBySource.get(e.source_id).add(acc);
+      }
+    }
+    for (const s of DATA.sources || []) {
+      const suffix = s.healthy ? "" : " (unresolved)";
+      items.push({ label: s.label + suffix, sourceId: s.source_id, folder: "", depth: 1 });
+      const dirs = Array.from(foldersBySource.get(s.source_id) || []).sort((a, b) => a.localeCompare(b));
+      for (const d of dirs) {
+        const depth = 1 + d.split("/").length;
+        const name = d.split("/").pop();
+        items.push({ label: name, sourceId: s.source_id, folder: d, depth: depth });
+      }
+    }
+
+    for (const it of items) {
+      const li = document.createElement("li");
+      li.className = "tree-item";
+      if (activeFolder.sourceId === it.sourceId && activeFolder.folder === it.folder) {
+        li.className += " active";
+      }
+      li.style.paddingLeft = (8 + it.depth * 14) + "px";
+      li.textContent = it.label;
+      li.addEventListener("click", function () {
+        activeFolder = { sourceId: it.sourceId, folder: it.folder };
+        buildFolderTree();
+        renderTable();
+      });
+      treeEl.appendChild(li);
+    }
+  }
+
+  function findExcerpt(entry, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return "";
+    const fields = [entry.description || "", entry.note || "", entry.provenance || ""];
+    for (const f of fields) {
+      const pos = f.toLowerCase().indexOf(q);
+      if (pos !== -1) {
+        const start = Math.max(0, pos - 40);
+        const end = Math.min(f.length, pos + q.length + 60);
+        return (start > 0 ? "…" : "") + f.slice(start, end) + (end < f.length ? "…" : "");
+      }
+    }
+    return "";
+  }
+
+  function matchesSearch(entry, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    const hay = [
+      entry.rel_path_display,
+      entry.description,
+      entry.note,
+      entry.provenance,
+      entry.status,
+      entry.sha256 || "",
+      entry.history_search || ""
+    ].join("\n").toLowerCase();
+    return hay.indexOf(q) !== -1;
+  }
+
+  function filteredEntries() {
+    const statusVal = statusEl.value;
+    const query = searchEl.value || "";
+    const includeSub = subEl.checked;
+
+    const list = ENTRIES.filter(e => {
+      if (statusVal !== "all" && e.status !== statusVal) return false;
+      if (activeFolder.sourceId !== null) {
+        if (e.source_id !== activeFolder.sourceId) return false;
+        const dir = entryDir(e.rel_path_display);
+        if (activeFolder.folder === "") {
+          if (!includeSub && dir !== "") return false;
+        } else if (includeSub) {
+          if (dir !== activeFolder.folder && !dir.startsWith(activeFolder.folder + "/")) return false;
+        } else {
+          if (dir !== activeFolder.folder) return false;
+        }
+      }
+      return matchesSearch(e, query);
+    });
+
+    const sortMode = sortEl.value;
+    list.sort((a, b) => {
+      if (sortMode === "name_asc") return a.rel_path_display.localeCompare(b.rel_path_display);
+      if (sortMode === "name_desc") return b.rel_path_display.localeCompare(a.rel_path_display);
+      if (sortMode === "modified_desc") return (b.mtime_ns || 0) - (a.mtime_ns || 0);
+      if (sortMode === "modified_asc") return (a.mtime_ns || 0) - (b.mtime_ns || 0);
+      if (sortMode === "size_desc") return (b.size_bytes || 0) - (a.size_bytes || 0);
+      if (sortMode === "size_asc") return (a.size_bytes || 0) - (b.size_bytes || 0);
+      return 0;
+    });
+    return list;
+  }
+
+  function renderTable() {
+    const list = filteredEntries();
+    const query = searchEl.value || "";
+    countEl.textContent = list.length + " shown";
+    clearNode(tbodyEl);
+
+    if (list.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty-state";
+      td.textContent = "No matching files.";
+      tr.appendChild(td);
+      tbodyEl.appendChild(tr);
+      return;
+    }
+
+    for (const e of list) {
+      const tr = document.createElement("tr");
+      if (e.entry_id === selectedEntryId) tr.className = "selected";
+      tr.addEventListener("click", function () {
+        selectedEntryId = e.entry_id;
+        renderTable();
+        renderDetails(e);
+      });
+
+      const tdPath = document.createElement("td");
+      tdPath.className = "path-cell";
+      appendHighlighted(tdPath, e.rel_path_display, query);
+      const exc = findExcerpt(e, query);
+      if (exc) {
+        const sp = document.createElement("span");
+        sp.className = "excerpt";
+        appendHighlighted(sp, exc, query);
+        tdPath.appendChild(sp);
+      }
+
+      const tdType = document.createElement("td");
+      tdType.textContent = e.extension;
+
+      const tdSize = document.createElement("td");
+      tdSize.textContent = formatSize(e.size_bytes);
+
+      const tdMod = document.createElement("td");
+      tdMod.textContent = formatDate(e.mtime_utc);
+
+      const tdStatus = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = "badge badge-" + e.status;
+      badge.textContent = e.status;
+      tdStatus.appendChild(badge);
+
+      tr.appendChild(tdPath);
+      tr.appendChild(tdType);
+      tr.appendChild(tdSize);
+      tr.appendChild(tdMod);
+      tr.appendChild(tdStatus);
+      tbodyEl.appendChild(tr);
+    }
+  }
+
+  function addKV(grid, k, v) {
+    const dk = document.createElement("div");
+    dk.className = "kv-k";
+    dk.textContent = k;
+    const dv = document.createElement("div");
+    dv.className = "kv-v";
+    dv.textContent = v;
+    grid.appendChild(dk);
+    grid.appendChild(dv);
+  }
+
+  function renderDetails(e) {
+    clearNode(detailsEl);
+    if (!e) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "Select a file to inspect details.";
+      detailsEl.appendChild(empty);
+      return;
+    }
+    const query = searchEl.value || "";
+    const src = SOURCES.get(e.source_id);
+
+    const h2 = document.createElement("h2");
+    appendHighlighted(h2, e.rel_path_display, query);
+    detailsEl.appendChild(h2);
+
+    const prov = document.createElement("div");
+    prov.style.fontSize = "12px";
+    prov.style.color = "var(--muted)";
+    appendHighlighted(prov, "Source: " + (src ? src.label : e.source_id) + " • Provenance: " + e.provenance, query);
+    detailsEl.appendChild(prov);
+
+    // Actions: Copy Local Path + relative / file:/// link (when healthy & present)
+    if (e.local_path || e.href) {
+      const act = document.createElement("div");
+      act.className = "action-row";
+      if (e.local_path) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.textContent = "Copy Local Path";
+        copyBtn.addEventListener("click", function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(e.local_path).then(function () {
+              copyBtn.textContent = "Copied!";
+              setTimeout(function () { copyBtn.textContent = "Copy Local Path"; }, 1400);
+            });
+          } else {
+            window.prompt("Copy local path:", e.local_path);
+          }
+        });
+        act.appendChild(copyBtn);
+      }
+      if (e.href && e.status === "present" && src && src.healthy) {
+        const a = document.createElement("a");
+        a.className = "action-link";
+        a.href = e.href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "Open File Link";
+        act.appendChild(a);
+      }
+      detailsEl.appendChild(act);
+    }
+
+    // Description
+    const descSec = document.createElement("div");
+    descSec.className = "details-section";
+    const descH = document.createElement("h3");
+    descH.textContent = "Description";
+    descSec.appendChild(descH);
+    const descP = document.createElement("div");
+    descP.className = "desc-text";
+    appendHighlighted(descP, e.description || "(No description)", query);
+    descSec.appendChild(descP);
+    detailsEl.appendChild(descSec);
+
+    // Note
+    const noteSec = document.createElement("div");
+    noteSec.className = "details-section";
+    const noteH = document.createElement("h3");
+    noteH.textContent = "Catalog Note";
+    noteSec.appendChild(noteH);
+    const noteP = document.createElement("div");
+    noteP.className = "note-text";
+    appendHighlighted(noteP, e.note || "(No note)", query);
+    noteSec.appendChild(noteP);
+    detailsEl.appendChild(noteSec);
+
+    // Metadata
+    const metaSec = document.createElement("div");
+    metaSec.className = "details-section";
+    const metaH = document.createElement("h3");
+    metaH.textContent = "Metadata";
+    metaSec.appendChild(metaH);
+    const grid = document.createElement("div");
+    grid.className = "kv-grid";
+    addKV(grid, "Entry ID", e.entry_id);
+    addKV(grid, "Status", e.status);
+    addKV(grid, "Extension", e.extension);
+    addKV(grid, "Size", formatSize(e.size_bytes));
+    addKV(grid, "Modified", formatDate(e.mtime_utc));
+    addKV(grid, "First Seen", formatDate(e.first_seen_utc));
+    addKV(grid, "Last Seen", formatDate(e.last_seen_utc));
+    addKV(grid, "SHA-256", e.sha256 || "—");
+    if (e.local_path) addKV(grid, "Local Path", e.local_path);
+    metaSec.appendChild(grid);
+    detailsEl.appendChild(metaSec);
+
+    // Related Content (deduplicated)
+    const relGroup = e.sha256 ? RELATED[e.sha256] : null;
+    if (relGroup) {
+      const peers = relGroup.filter(r => r.entry_id !== e.entry_id);
+      if (peers.length > 0) {
+        const relSec = document.createElement("div");
+        relSec.className = "details-section";
+        const relH = document.createElement("h3");
+        relH.textContent = "Related Content (" + peers.length + ")";
+        relSec.appendChild(relH);
+        for (const p of peers) {
+          const card = document.createElement("div");
+          card.className = "rel-card";
+          card.textContent = p.rel_path_display + " [" + p.status + "]";
+          relSec.appendChild(card);
+        }
+        detailsEl.appendChild(relSec);
+      }
+    }
+
+    // Observed History
+    const histSec = document.createElement("div");
+    histSec.className = "details-section";
+    const histH = document.createElement("h3");
+    histH.textContent = "Observed History (" + (e.revisions || []).length + ")";
+    histSec.appendChild(histH);
+    for (const r of e.revisions || []) {
+      const card = document.createElement("div");
+      card.className = "rev-card";
+      let line = formatDate(r.observed_utc) + " — " + r.event_type + " (" + r.status + ")";
+      if (r.move_from_path && r.move_to_path) {
+        line += " • " + r.move_from_path + " → " + r.move_to_path;
+      }
+      const top = document.createElement("div");
+      top.style.fontWeight = "600";
+      appendHighlighted(top, line, query);
+      card.appendChild(top);
+      if (r.ai_changes_excerpt) {
+        const ch = document.createElement("div");
+        ch.style.color = "var(--muted)";
+        appendHighlighted(ch, "Changes: " + r.ai_changes_excerpt, query);
+        card.appendChild(ch);
+      }
+      histSec.appendChild(card);
+    }
+    detailsEl.appendChild(histSec);
+  }
+
+  searchEl.addEventListener("input", function () {
+    renderTable();
+    if (selectedEntryId) {
+      const cur = ENTRIES.find(x => x.entry_id === selectedEntryId);
+      if (cur) renderDetails(cur);
+    }
+  });
+  statusEl.addEventListener("change", renderTable);
+  sortEl.addEventListener("change", renderTable);
+  subEl.addEventListener("change", renderTable);
+
+  buildFolderTree();
+  renderTable();
+})();
+</script>
+</body>
+</html>

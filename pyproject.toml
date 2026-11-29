@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filecatalog"
+dynamic = ["version"]
+description = "Standalone Windows desktop application for incremental, searchable, AI-annotated file catalogs."
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.7",
+    "httpx>=0.27",
+    "pypdf>=4.0",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-qt>=4.4",
+    "respx>=0.21",
+    "pyinstaller>=6.6",
+]
+
+[project.scripts]
+filecatalog = "filecatalog.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "filecatalog.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+filecatalog = ["db/*.sql", "export/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
