@@ -162,6 +162,9 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
         # Verify auto-sizing fits content horizontally on standard screens and clamps on small screens
         d_ai._fit_to_content_and_screen(available_geometry=QRect(0, 0, 1920, 1080))
         assert d_ai.width() >= d_ai._body.sizeHint().width()
+        assert d_ai.key_edit.minimumWidth() >= d_ai.key_edit.fontMetrics().horizontalAdvance(
+            d_ai.key_edit.placeholderText()
+        )
         assert d_ai.width() <= int(1920 * 0.92)
         assert d_ai.height() <= int(1080 * 0.90)
 

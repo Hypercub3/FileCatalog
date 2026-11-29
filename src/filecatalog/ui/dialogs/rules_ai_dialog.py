@@ -139,7 +139,7 @@ class SearchableModelComboBox(QComboBox):
         self.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.setMinimumContentsLength(28)
+        self.setMinimumContentsLength(40)
         self.setModel(self._proxy_model)
 
         comp = QCompleter(self._proxy_model, self)
@@ -345,7 +345,11 @@ class RulesAIDialog(QDialog):
         key_row = QHBoxLayout()
         self.key_edit = QLineEdit(ai_box)
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_edit.setPlaceholderText("Enter API key (never saved to catalog.json)…")
+        placeholder = "Enter API key (never saved to catalog.json)…"
+        self.key_edit.setPlaceholderText(placeholder)
+        self.key_edit.setMinimumWidth(
+            self.key_edit.fontMetrics().horizontalAdvance(placeholder) + 24
+        )
         self.key_edit.textChanged.connect(self._on_key_input_changed)
         key_row.addWidget(self.key_edit, 1)
 
@@ -486,7 +490,8 @@ class RulesAIDialog(QDialog):
             if needs_vscroll
             else 0
         )
-        ideal_w = content_hint.width() + margins.left() + margins.right() + frame + vbar_w + 4
+        extra_w = self.fontMetrics().averageCharWidth() * 6
+        ideal_w = content_hint.width() + margins.left() + margins.right() + frame + vbar_w + extra_w
 
         target_w = min(ideal_w, max_w) if max_w is not None else ideal_w
         target_h = min(ideal_h, max_h) if max_h is not None else ideal_h
