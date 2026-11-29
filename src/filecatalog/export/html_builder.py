@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
-from filecatalog.config import load_config
+from filecatalog.config import load_config, provider_display_name
 from filecatalog.db.connection import connect
 from filecatalog.db.repository import CatalogRepository, EntryRecord, utc_now_iso
 from filecatalog.paths import atomic_replace, normalize_abs_path
@@ -39,7 +39,8 @@ def safe_embed_json(data: Any) -> str:
 
 def _format_provenance(entry: EntryRecord) -> str:
     if entry.description_source in ("ai", "reused"):
-        parts = [p for p in (entry.ai_provider, entry.ai_model) if p]
+        prov = provider_display_name(entry.ai_provider) if entry.ai_provider else None
+        parts = [p for p in (prov, entry.ai_model) if p]
         tag = " / ".join(parts) if parts else "AI"
         return f"{tag} (reused)" if entry.description_source == "reused" else tag
     return "Metadata only"

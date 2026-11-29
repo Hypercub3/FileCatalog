@@ -48,6 +48,7 @@ from filecatalog.config import (
     load_config,
     make_source_config,
     proposed_title,
+    provider_display_name,
     save_config,
 )
 from filecatalog.db.connection import connect, immediate_transaction
@@ -93,7 +94,8 @@ def highlight_html_text(text: str, query: str) -> str:
 
 def _format_provenance(entry: EntryRecord) -> str:
     if entry.description_source in ("ai", "reused"):
-        parts = [p for p in (entry.ai_provider, entry.ai_model) if p]
+        prov = provider_display_name(entry.ai_provider) if entry.ai_provider else None
+        parts = [p for p in (prov, entry.ai_model) if p]
         tag = " / ".join(parts) if parts else "AI"
         return f"{tag} (reused from {entry.reused_from_path})" if entry.description_source == "reused" and entry.reused_from_path else tag
     return "Metadata only"

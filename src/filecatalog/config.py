@@ -20,8 +20,19 @@ from filecatalog.paths import (
 
 SCHEMA_VERSION = 1
 
-SUPPORTED_PROVIDERS = ("openrouter", "openai", "anthropic", "google")
+SUPPORTED_PROVIDERS = ("anthropic", "google", "openai", "openrouter")
+PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "anthropic": "Anthropic",
+    "google": "Google",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+}
 SUPPORTED_MOVE_MODES = ("auto", "review", "separate")
+
+
+def provider_display_name(provider: str) -> str:
+    """Return the proper-cased display name for a provider ID."""
+    return PROVIDER_DISPLAY_NAMES.get(provider.strip().lower(), provider)
 
 DEFAULT_EXCLUDED_DIRS = [".git", ".venv", "node_modules", "__pycache__"]
 DEFAULT_EXTENSIONS = ["*"]

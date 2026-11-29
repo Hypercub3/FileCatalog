@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from filecatalog.config import provider_display_name
+
 
 class PreflightRegenerateDialog(QDialog):
     """Displays target file count, estimated sample chars, and active provider/model."""
@@ -39,7 +41,7 @@ class PreflightRegenerateDialog(QDialog):
         form = QFormLayout()
         self.count_label = QLabel(f"{target_count:,} file(s)", self)
         self.chars_label = QLabel(f"~{estimated_sample_chars:,} characters", self)
-        self.provider_label = QLabel(provider, self)
+        self.provider_label = QLabel(provider_display_name(provider), self)
         self.model_label = QLabel(model or "(none selected)", self)
 
         form.addRow("Target files:", self.count_label)

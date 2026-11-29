@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import (
+    QModelIndex,
+    QSortFilterProxyModel,
+    QStringListModel,
+    Qt,
+    QTimer,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -40,6 +46,7 @@ from filecatalog.config import (
     CatalogConfig,
     ConfigError,
     atomic_write_json,
+    provider_display_name,
     save_config,
 )
 from filecatalog.scanner.rules import format_extension_list, split_extension_input
@@ -82,6 +89,139 @@ def record_extension_history(exts: list[str]) -> list[str]:
     hist = hist[:MAX_EXTENSION_HISTORY]
     atomic_write_json(extension_history_path(), hist)
     return hist
+
+
+class MultiTermFilterProxyModel(QSortFilterProxyModel):
+    """Case-insensitive space-separated AND filter over string items."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._terms: list[str] = []
+
+    def set_filter_text(self, text: str) -> None:
+        new_terms = [t.lower() for t in text.split() if t.strip()]
+        if new_terms == self._terms:
+            return
+        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+            self.beginFilterChange()
+            self._terms = new_terms
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._terms = new_terms
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self._terms:
+            return True
+        model = self.sourceModel()
+        if model is None:
+            return True
+        idx = model.index(source_row, 0, source_parent)
+        val = str(model.data(idx, Qt.ItemDataRole.DisplayRole) or "").lower()
+        return all(term in val for term in self._terms)
+
+
+class SearchableModelComboBox(QComboBox):
+    """Editable combobox with live space-separated AND filtering on its dropdown list."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._source_model = QStringListModel(self)
+        self._proxy_model = MultiTermFilterProxyModel(self)
+        self._proxy_model.setSourceModel(self._source_model)
+        self._is_exact_selection = True
+
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setModel(self._proxy_model)
+
+        comp = QCompleter(self._proxy_model, self)
+        comp.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.activated[str].connect(self._on_completer_activated)
+        self._completer = comp
+        self.setCompleter(comp)
+
+        line_edit = self.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText("Select or filter models (space = AND)…")
+            line_edit.textEdited.connect(self._on_text_edited)
+
+        self.activated[int].connect(self._on_combo_activated)
+
+    def _apply_filter_preserving_text(self, text: str) -> None:
+        line_edit = self.lineEdit()
+        pos = line_edit.cursorPosition() if line_edit is not None else len(text)
+        self.blockSignals(True)
+        self._proxy_model.set_filter_text(text)
+        self.setCurrentIndex(-1)
+        if line_edit is not None:
+            line_edit.setText(text)
+            line_edit.setCursorPosition(min(pos, len(text)))
+        else:
+            self.setEditText(text)
+        self.blockSignals(False)
+
+    def _on_text_edited(self, text: str) -> None:
+        self._is_exact_selection = False
+        self._apply_filter_preserving_text(text)
+        if text.strip() and self._proxy_model.rowCount() > 0:
+            self._completer.complete()
+        else:
+            self._completer.popup().hide()
+
+    def _on_completer_activated(self, text: str) -> None:
+        self._is_exact_selection = True
+        line_edit = self.lineEdit()
+        if line_edit is not None:
+            line_edit.setText(text)
+
+    def _on_combo_activated(self, _index: int) -> None:
+        self._is_exact_selection = True
+
+    def set_models(self, models: list[str]) -> None:
+        current_text = self.currentText()
+        line_edit = self.lineEdit()
+        pos = line_edit.cursorPosition() if line_edit is not None else len(current_text)
+        self.blockSignals(True)
+        self._source_model.setStringList(list(models))
+        if self._is_exact_selection:
+            self._proxy_model.set_filter_text("")
+            idx = self.findText(current_text)
+            self.setCurrentIndex(idx)
+            if idx < 0:
+                self.setEditText(current_text)
+        else:
+            self._proxy_model.set_filter_text(current_text)
+            self.setCurrentIndex(-1)
+            self.setEditText(current_text)
+        if line_edit is not None:
+            line_edit.setCursorPosition(min(pos, len(current_text)))
+        self.blockSignals(False)
+
+    def set_model_text(self, text: str) -> None:
+        self._is_exact_selection = True
+        self.blockSignals(True)
+        self._proxy_model.set_filter_text("")
+        idx = self.findText(text)
+        self.setCurrentIndex(idx)
+        if idx < 0:
+            self.setEditText(text)
+        self.blockSignals(False)
+
+    def showPopup(self) -> None:
+        current_text = self.currentText()
+        if self._is_exact_selection:
+            self.blockSignals(True)
+            self._proxy_model.set_filter_text("")
+            idx = self.findText(current_text)
+            self.setCurrentIndex(idx)
+            if idx < 0:
+                self.setEditText(current_text)
+            self.blockSignals(False)
+        else:
+            self._apply_filter_preserving_text(current_text)
+        super().showPopup()
 
 
 class RulesAIDialog(QDialog):
@@ -158,34 +298,25 @@ class RulesAIDialog(QDialog):
         af = QFormLayout(ai_box)
 
         self.provider_combo = QComboBox(ai_box)
-        for p in SUPPORTED_PROVIDERS:
-            self.provider_combo.addItem(p)
-        self.provider_combo.setCurrentText(cfg.provider)
-        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        for p in sorted(SUPPORTED_PROVIDERS, key=lambda pid: provider_display_name(pid).lower()):
+            self.provider_combo.addItem(provider_display_name(p), p)
+        prov_idx = self.provider_combo.findData(cfg.provider)
+        if prov_idx >= 0:
+            self.provider_combo.setCurrentIndex(prov_idx)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         af.addRow("Provider:", self.provider_combo)
 
-        # Searchable multi-term model filter + editable model combobox
+        # Combined searchable model combobox (space = AND) + Refresh button
         model_col = QVBoxLayout()
-        filter_row = QHBoxLayout()
-        self.model_filter_edit = QLineEdit(ai_box)
-        self.model_filter_edit.setPlaceholderText("Filter models (space-separated terms)…")
-        self.model_filter_edit.textChanged.connect(self._apply_model_filter)
-        filter_row.addWidget(self.model_filter_edit, 1)
+        model_row = QHBoxLayout()
+        self.model_combo = SearchableModelComboBox(ai_box)
+        self.model_combo.set_model_text(cfg.model)
+        model_row.addWidget(self.model_combo, 1)
 
         self.refresh_models_btn = QPushButton("Refresh Models", ai_box)
         self.refresh_models_btn.clicked.connect(self._trigger_model_discovery)
-        filter_row.addWidget(self.refresh_models_btn)
-        model_col.addLayout(filter_row)
-
-        self.model_combo = QComboBox(ai_box)
-        self.model_combo.setEditable(True)
-        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.model_combo.setCurrentText(cfg.model)
-        comp = QCompleter(self.model_combo.model(), self.model_combo)
-        comp.setFilterMode(Qt.MatchFlag.MatchContains)
-        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.model_combo.setCompleter(comp)
-        model_col.addWidget(self.model_combo)
+        model_row.addWidget(self.refresh_models_btn)
+        model_col.addLayout(model_row)
 
         self.model_status_lbl = QLabel("Enter a model ID or pick from discovered models.", ai_box)
         model_col.addWidget(self.model_status_lbl)
@@ -329,6 +460,12 @@ class RulesAIDialog(QDialog):
             self._instructions, self._prompt_title = dlg.result_values()
             self._update_prompt_summary()
 
+    def _selected_provider(self) -> str:
+        data = self.provider_combo.currentData()
+        if data:
+            return str(data)
+        return self.provider_combo.currentText().strip().lower()
+
     def _active_key_for_provider(self, provider: str) -> Optional[str]:
         typed = self.key_edit.text().strip()
         if typed:
@@ -336,12 +473,13 @@ class RulesAIDialog(QDialog):
         return resolve_api_key(provider, session_key=self.session_keys.get(provider))
 
     def _update_key_status(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         typed = self.key_edit.text().strip()
         src_txt = describe_key_source(prov, session_key=typed or self.session_keys.get(prov))
         self.key_source_lbl.setText(f"Key status: {src_txt}")
 
-    def _on_provider_changed(self, new_provider: str) -> None:
+    def _on_provider_changed(self, _index: int = -1) -> None:
+        new_provider = self._selected_provider()
         # Remember model for previous provider
         prev_model = self.model_combo.currentText().strip()
         if prev_model:
@@ -350,13 +488,13 @@ class RulesAIDialog(QDialog):
         self.key_edit.blockSignals(True)
         self.key_edit.setText(self.session_keys.get(new_provider, ""))
         self.key_edit.blockSignals(False)
-        self.model_combo.setCurrentText(self._provider_models.get(new_provider, ""))
+        self.model_combo.set_model_text(self._provider_models.get(new_provider, ""))
         self._update_key_status()
         self._load_cached_models_into_combo()
         self._debounce.start()
 
     def _on_key_input_changed(self, text: str) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         if text.strip():
             self.session_keys[prov] = text.strip()
         else:
@@ -365,7 +503,7 @@ class RulesAIDialog(QDialog):
         self._debounce.start()
 
     def _save_dpapi_key(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         val = self.key_edit.text().strip()
         if not val:
             QMessageBox.warning(self, "Empty Key", "Enter an API key first before saving.")
@@ -381,44 +519,33 @@ class RulesAIDialog(QDialog):
         self._trigger_model_discovery()
 
     def _clear_dpapi_key(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         delete_dpapi_key(prov)
         self.session_keys.pop(prov, None)
         self.key_edit.clear()
         self._update_key_status()
 
     def _load_cached_models_into_combo(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         key = self._active_key_for_provider(prov)
         cached = load_cached_models(prov, key)
         if cached:
             self._all_discovered_models = list(cached.models)
-            self._apply_model_filter()
+            self.model_combo.set_models(self._all_discovered_models)
             self.model_status_lbl.setText(
                 f"Cached {len(cached.models)} model(s) from {cached.fetched_utc}"
             )
         else:
             self._all_discovered_models = []
-            self._apply_model_filter()
-
-    def _apply_model_filter(self) -> None:
-        current_text = self.model_combo.currentText()
-        terms = [t.lower() for t in self.model_filter_edit.text().split() if t.strip()]
-        filtered = [
-            m for m in self._all_discovered_models if all(term in m.lower() for term in terms)
-        ]
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-        self.model_combo.addItems(filtered)
-        self.model_combo.setCurrentText(current_text)
-        self.model_combo.blockSignals(False)
+            self.model_combo.set_models([])
 
     def _trigger_model_discovery(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
+        prov_label = provider_display_name(prov)
         key = self._active_key_for_provider(prov)
         if prov != "openrouter" and not key:
             self.model_status_lbl.setText(
-                f"Enter an API key for '{prov}' to fetch models, or type a model ID manually."
+                f"Enter an API key for '{prov_label}' to fetch models, or type a model ID manually."
             )
             return
 
@@ -427,7 +554,7 @@ class RulesAIDialog(QDialog):
 
         self._disc_req_id += 1
         req_id = self._disc_req_id
-        self.model_status_lbl.setText(f"Fetching models from {prov}…")
+        self.model_status_lbl.setText(f"Fetching models from {prov_label}…")
         worker = ModelDiscoveryWorker(req_id, prov, key, parent=self)
         worker.discovered.connect(self._on_models_discovered)
         worker.failed.connect(self._on_models_failed)
@@ -436,12 +563,12 @@ class RulesAIDialog(QDialog):
 
     def _on_models_discovered(self, req_id: int, res: ModelDiscoveryResult) -> None:
         # Discard stale responses if user switched providers or triggered a newer fetch
-        if req_id != self._disc_req_id or res.provider != self.provider_combo.currentText():
+        if req_id != self._disc_req_id or res.provider != self._selected_provider():
             return
         self._all_discovered_models = list(res.models)
-        self._apply_model_filter()
+        self.model_combo.set_models(self._all_discovered_models)
         self.model_status_lbl.setText(
-            f"Loaded {len(res.models)} model(s) from {res.provider} ({res.fetched_utc})"
+            f"Loaded {len(res.models)} model(s) from {provider_display_name(res.provider)} ({res.fetched_utc})"
         )
 
     def _on_models_failed(self, req_id: int, err: str) -> None:
@@ -450,7 +577,7 @@ class RulesAIDialog(QDialog):
         self.model_status_lbl.setText(f"Model fetch failed: {err}")
 
     def _save(self) -> None:
-        prov = self.provider_combo.currentText()
+        prov = self._selected_provider()
         model_id = self.model_combo.currentText().strip()
         if model_id:
             self._provider_models[prov] = model_id

@@ -119,7 +119,7 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
     qtbot.addWidget(d_pre)
     assert "12" in d_pre.count_label.text()
     assert "48,000" in d_pre.chars_label.text()
-    assert d_pre.provider_label.text() == "openrouter"
+    assert d_pre.provider_label.text() == "OpenRouter"
 
     # 2. PromptEditorDialog
     d_prompt = PromptEditorDialog(instructions="Custom prompt", prompt_title="My Preset")
@@ -145,5 +145,48 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
     with mock.patch.object(RulesAIDialog, "_trigger_model_discovery", lambda self: None):
         d_ai = RulesAIDialog(cat, cfg)
         qtbot.addWidget(d_ai)
-        assert d_ai.provider_combo.currentText() == "openrouter"
+        provider_labels = [
+            d_ai.provider_combo.itemText(i) for i in range(d_ai.provider_combo.count())
+        ]
+        provider_ids = [
+            d_ai.provider_combo.itemData(i) for i in range(d_ai.provider_combo.count())
+        ]
+        assert provider_labels == ["Anthropic", "Google", "OpenAI", "OpenRouter"]
+        assert provider_ids == ["anthropic", "google", "openai", "openrouter"]
+        assert d_ai.provider_combo.currentText() == "OpenRouter"
+        assert d_ai.provider_combo.currentData() == "openrouter"
+        assert not hasattr(d_ai, "model_filter_edit")
+
+        # Test combined searchable model dropdown with space = AND filtering
+        d_ai.model_combo.set_models(
+            [
+                "anthropic/claude-3.5-sonnet",
+                "google/gemini-2.5-flash",
+                "openai/gpt-4o",
+                "openai/gpt-4o-mini",
+                "openai/gpt-5-mini",
+            ]
+        )
+        d_ai.model_combo.lineEdit().setText("gpt mini")
+        d_ai.model_combo._on_text_edited("gpt mini")
+        filtered = [d_ai.model_combo.itemText(i) for i in range(d_ai.model_combo.count())]
+        assert filtered == ["openai/gpt-4o-mini", "openai/gpt-5-mini"]
+        assert d_ai.model_combo.currentText() == "gpt mini"
+
+        # Order-independent & case-insensitive AND matching
+        d_ai.model_combo._on_text_edited("MINI GPT")
+        filtered_rev = [d_ai.model_combo.itemText(i) for i in range(d_ai.model_combo.count())]
+        assert filtered_rev == ["openai/gpt-4o-mini", "openai/gpt-5-mini"]
+
+        # Selecting a model sets it cleanly and saves it
+        d_ai.model_combo._on_completer_activated("openai/gpt-4o-mini")
+        assert d_ai.model_combo.currentText() == "openai/gpt-4o-mini"
+
+        # Switch to OpenAI and verify canonical ID + model persist on save
+        d_ai.provider_combo.setCurrentIndex(provider_labels.index("OpenAI"))
+        d_ai.model_combo.set_model_text("gpt-4o-mini")
+        d_ai._save()
+        saved_cfg = load_config(cat)
+        assert saved_cfg.provider == "openai"
+        assert saved_cfg.model == "gpt-4o-mini"
         d_ai.close()
