@@ -25,6 +25,9 @@ dev = [
 [project.scripts]
 filecatalog = "filecatalog.cli:main"
 
+[project.gui-scripts]
+filecatalogw = "filecatalog.cli:main"
+
 [tool.setuptools.dynamic]
 version = {attr = "filecatalog.__version__"}
 

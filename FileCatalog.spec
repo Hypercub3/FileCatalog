@@ -139,6 +139,20 @@ if ONEFILE:
         console=True,
         version=win_version,
     )
+    exe_gui = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="FileCatalogW",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        version=win_version,
+    )
 else:
     exe = EXE(
         pyz,
@@ -153,8 +167,22 @@ else:
         console=True,
         version=win_version,
     )
+    exe_gui = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="FileCatalogW",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        version=win_version,
+    )
     coll = COLLECT(
         exe,
+        exe_gui,
         a.binaries,
         a.datas,
         strip=False,

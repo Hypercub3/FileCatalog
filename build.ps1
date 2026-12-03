@@ -130,9 +130,17 @@ $ExePath = if ($OneFile) {
 } else {
     Join-Path $RepoRoot "dist\FileCatalog\FileCatalog.exe"
 }
+$GuiExePath = if ($OneFile) {
+    Join-Path $RepoRoot "dist\FileCatalogW.exe"
+} else {
+    Join-Path $RepoRoot "dist\FileCatalog\FileCatalogW.exe"
+}
 
 if (-not (Test-Path $ExePath)) {
     throw "Expected executable not found at $ExePath"
+}
+if (-not (Test-Path $GuiExePath)) {
+    throw "Expected windowless GUI executable not found at $GuiExePath"
 }
 
 $VerOut = & $ExePath --version

@@ -15,14 +15,32 @@ from filecatalog.export.html_builder import build_html_catalog
 from filecatalog.scanner.engine import ScanEngine
 
 
-def resolve_executable_command() -> list[str]:
+def _ensure_stdio() -> None:
+    """Prevent NoneType write errors when running under pythonw.exe or console=False."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def resolve_executable_command(*, windowless: bool = False) -> list[str]:
     """Return the invocation prefix for spawning FileCatalog (frozen .exe or python main.py)."""
+    exe = Path(sys.executable)
     if getattr(sys, "frozen", False):
-        return [sys.executable]
+        if windowless and sys.platform == "win32":
+            gui_exe = exe.with_name("FileCatalogW.exe")
+            if gui_exe.is_file():
+                return [str(gui_exe)]
+        return [str(exe)]
+    py_exe = exe
+    if windowless and sys.platform == "win32":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.is_file():
+            py_exe = pyw
     main_py = Path(__file__).resolve().parents[2] / "main.py"
     if main_py.is_file():
-        return [sys.executable, str(main_py)]
-    return [sys.executable, "-m", "filecatalog.cli"]
+        return [str(py_exe), str(main_py)]
+    return [str(py_exe), "-m", "filecatalog.cli"]
 
 
 def create_watcher_launcher(
@@ -31,7 +49,7 @@ def create_watcher_launcher(
     """Generate a lightweight .cmd launcher (or .lnk shortcut) inside catalog_dir."""
     cat = Path(catalog_dir)
     cat.mkdir(parents=True, exist_ok=True)
-    cmd_parts = resolve_executable_command()
+    cmd_parts = resolve_executable_command(windowless=True)
 
     if create_lnk and sys.platform == "win32":
         lnk_path = cat / "Watch FileCatalog.lnk"
@@ -54,6 +72,7 @@ def create_watcher_launcher(
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True,
             text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0 and lnk_path.is_file():
             return lnk_path
@@ -177,6 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _ensure_stdio()
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
     # Fast-path --version before touching Qt or catalogs
