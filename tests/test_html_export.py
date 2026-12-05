@@ -58,8 +58,10 @@ def test_html_export_xss_escaping_and_structure(make_catalog):
     assert "\u2028" not in embedded
     assert "\u2029" not in embedded
 
-    # 2. Safe DOM rendering: no innerHTML usage in template JS
+    # 2. Safe DOM rendering: no innerHTML usage in template JS, natural numeric sort enabled
     assert "innerHTML" not in raw_html
+    assert "compareNaturalPath" in raw_html
+    assert "numeric: true" in raw_html
 
     # 3. Valid JSON round-trip & expected fields
     data = _extract_embedded_json(raw_html)

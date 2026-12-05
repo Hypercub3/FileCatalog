@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import stat
 import sys
 from ctypes import wintypes
@@ -176,6 +177,29 @@ def fold_rel_path_key(rel_path_display: str) -> str:
     """Validate and case-fold a relative display path for NTFS-aware uniqueness."""
     validated = validate_rel_path(rel_path_display)
     return validated.casefold()
+
+
+_NATURAL_SPLIT_RE = re.compile(r"([0-9]+)")
+
+
+def natural_sort_key(text: str) -> tuple[tuple[int, int | str, int], ...]:
+    """Return a case-insensitive natural sort key (e.g. 'Page 2' before 'Page 10')."""
+    parts = _NATURAL_SPLIT_RE.split(text.casefold())
+    key: list[tuple[int, int | str, int]] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx % 2 == 1:
+            # Digits sort before text; shorter token breaks ties (e.g. '1' before '01').
+            key.append((0, int(part), len(part)))
+        else:
+            key.append((1, part, 0))
+    return tuple(key)
+
+
+def natural_path_sort_key(rel_path: str) -> tuple[tuple[tuple[int, int | str, int], ...], ...]:
+    """Segment-aware natural sort key for forward-slash relative paths."""
+    return tuple(natural_sort_key(seg) for seg in rel_path.replace("\\", "/").split("/"))
 
 
 def extract_extension(filename_or_rel_path: str) -> str:

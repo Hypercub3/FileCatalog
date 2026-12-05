@@ -10,6 +10,7 @@ from unittest import mock
 
 from PySide6.QtCore import QRect
 
+from filecatalog.ai.prompts import BUILTIN_INSTRUCTIONS
 from filecatalog.config import load_config
 from filecatalog.db.connection import connect
 from filecatalog.db.repository import CatalogRepository
@@ -127,7 +128,22 @@ def test_all_dialogs_smoke(make_catalog, qtbot, tmp_path: Path, monkeypatch):
     # 2. PromptEditorDialog
     d_prompt = PromptEditorDialog(instructions="Custom prompt", prompt_title="My Preset")
     qtbot.addWidget(d_prompt)
+    assert d_prompt.apply_preset_btn.text() == "Load Preset"
     assert d_prompt.result_values() == ("Custom prompt", "My Preset")
+
+    # Reset to Built-In populates editable built-in text and still resolves to built-in default
+    d_prompt._reset_builtin()
+    assert d_prompt.text_edit.toPlainText() == BUILTIN_INSTRUCTIONS
+    assert d_prompt.title_edit.text() == ""
+    assert d_prompt.result_values() == ("", "")
+
+    # Opening with built-in active presents editable built-in text
+    d_builtin = PromptEditorDialog(instructions="", prompt_title="")
+    qtbot.addWidget(d_builtin)
+    assert d_builtin.text_edit.toPlainText() == BUILTIN_INSTRUCTIONS
+    assert d_builtin.result_values() == ("", "")
+    d_builtin.text_edit.setPlainText(BUILTIN_INSTRUCTIONS + " Extra detail.")
+    assert d_builtin.result_values() == (BUILTIN_INSTRUCTIONS + " Extra detail.", "")
 
     # 3. SourcesDialog
     d_src = SourcesDialog(cat, cfg)
@@ -250,4 +266,63 @@ def test_recent_catalogs_dropdown_mru_switch_missing_and_clear(
     clear_act.trigger()
     assert load_recent_catalogs() == []
     assert [a.text() for a in win.recent_menu.actions()] == ["(No recent catalogs)"]
+    win.close()
+
+
+def test_catalog_table_and_folder_tree_natural_numeric_sort(
+    make_catalog, qtbot, tmp_path: Path, monkeypatch
+):
+    from PySide6.QtCore import Qt
+
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
+    src, cat, _ = make_catalog("natsort")
+
+    # Folders and files with numeric suffixes that lexicographical sort misorders
+    for folder in ("Book 1", "Book 2", "Book 10"):
+        (src / folder).mkdir()
+    for name in (
+        "Book 1/Page 1.png",
+        "Book 1/Page 2.png",
+        "Book 1/Page 10.png",
+        "Book 1/Page 11.png",
+        "Book 2/Page 1.png",
+        "Book 10/Page 1.png",
+        "Book 10/Page 2.png",
+    ):
+        (src / name).write_bytes(b"png")
+
+    ScanEngine(cat).run_scan(no_ai=True, export_html=False)
+
+    win = MainWindow(catalog_dir=cat)
+    qtbot.addWidget(win)
+
+    # Table ascending natural order
+    expected = [
+        "Book 1/Page 1.png",
+        "Book 1/Page 2.png",
+        "Book 1/Page 10.png",
+        "Book 1/Page 11.png",
+        "Book 2/Page 1.png",
+        "Book 10/Page 1.png",
+        "Book 10/Page 2.png",
+    ]
+    actual = [
+        win.table_model.entry_at(r).rel_path_display
+        for r in range(win.table_model.rowCount())
+    ]
+    assert actual == expected
+
+    # Table descending natural order
+    win.table_model.sort(0, Qt.SortOrder.DescendingOrder)
+    actual_desc = [
+        win.table_model.entry_at(r).rel_path_display
+        for r in range(win.table_model.rowCount())
+    ]
+    assert actual_desc == list(reversed(expected))
+
+    # Folder tree natural order (Book 1, Book 2, Book 10)
+    root_all = win.folder_tree.topLevelItem(0)
+    src_node = root_all.child(0)
+    folder_labels = [src_node.child(i).text(0) for i in range(src_node.childCount())]
+    assert folder_labels == ["Book 1", "Book 2", "Book 10"]
     win.close()

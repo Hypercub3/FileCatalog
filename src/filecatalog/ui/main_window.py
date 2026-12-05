@@ -58,7 +58,7 @@ from filecatalog.config import (
 )
 from filecatalog.db.connection import connect, immediate_transaction
 from filecatalog.db.repository import CatalogRepository, EntryRecord, RevisionRecord
-from filecatalog.paths import normalize_abs_path
+from filecatalog.paths import natural_path_sort_key, normalize_abs_path
 from filecatalog.scanner.engine import ScanSummary
 from filecatalog.scanner.relocation import (
     ResolvedSource,
@@ -356,6 +356,7 @@ class MainWindow(QMainWindow):
         self.table_view = QTableView(self.splitter)
         self.table_view.setModel(self.table_model)
         self.table_view.setSortingEnabled(True)
+        self.table_view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table_view.setAlternatingRowColors(True)
@@ -655,7 +656,7 @@ class MainWindow(QMainWindow):
             root_all.addChild(src_item)
 
             node_map: dict[str, QTreeWidgetItem] = {"": src_item}
-            for d in sorted(dirs_by_source.get(src.source_id, set()), key=str.casefold):
+            for d in sorted(dirs_by_source.get(src.source_id, set()), key=natural_path_sort_key):
                 parent_dir = d.rsplit("/", 1)[0] if "/" in d else ""
                 leaf = d.rsplit("/", 1)[-1]
                 parent_node = node_map.get(parent_dir, src_item)

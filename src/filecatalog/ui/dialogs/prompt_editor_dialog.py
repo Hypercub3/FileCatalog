@@ -46,7 +46,7 @@ class PromptEditorDialog(QDialog):
         self.preset_combo.setMinimumWidth(200)
         lib_row.addWidget(self.preset_combo, 1)
 
-        self.apply_preset_btn = QPushButton("Load Snapshot", self)
+        self.apply_preset_btn = QPushButton("Load Preset", self)
         self.apply_preset_btn.clicked.connect(self._load_selected_preset)
         lib_row.addWidget(self.apply_preset_btn)
 
@@ -80,7 +80,7 @@ class PromptEditorDialog(QDialog):
 
         self.text_edit = QPlainTextEdit(self)
         self.text_edit.setPlaceholderText(BUILTIN_INSTRUCTIONS)
-        self.text_edit.setPlainText(instructions)
+        self.text_edit.setPlainText(instructions if instructions.strip() else BUILTIN_INSTRUCTIONS)
         layout.addWidget(self.text_edit, 1)
 
         buttons = QDialogButtonBox(
@@ -128,7 +128,11 @@ class PromptEditorDialog(QDialog):
 
     def _reset_builtin(self) -> None:
         self.title_edit.clear()
-        self.text_edit.clear()
+        self.text_edit.setPlainText(BUILTIN_INSTRUCTIONS)
 
     def result_values(self) -> tuple[str, str]:
-        return self.text_edit.toPlainText().strip(), self.title_edit.text().strip()
+        text = self.text_edit.toPlainText().strip()
+        title = self.title_edit.text().strip()
+        if not text or (text == BUILTIN_INSTRUCTIONS.strip() and not title):
+            return "", ""
+        return text, title

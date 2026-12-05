@@ -8,6 +8,7 @@ from typing import Any, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from filecatalog.db.repository import EntryRecord
+from filecatalog.paths import natural_path_sort_key
 
 COLUMNS = ("Path", "Type", "Size", "Modified", "Status")
 
@@ -127,17 +128,18 @@ class CatalogTableModel(QAbstractTableModel):
         col = self._sort_col
 
         def _key(e: EntryRecord) -> Any:
+            path_key = natural_path_sort_key(e.rel_path_key)
             if col == 0:
-                return (e.rel_path_key, e.source_id)
+                return (path_key, e.source_id)
             if col == 1:
-                return (e.extension, e.rel_path_key)
+                return (e.extension, path_key)
             if col == 2:
-                return (e.size_bytes if e.size_bytes is not None else -1, e.rel_path_key)
+                return (e.size_bytes if e.size_bytes is not None else -1, path_key)
             if col == 3:
-                return (e.mtime_ns if e.mtime_ns is not None else -1, e.rel_path_key)
+                return (e.mtime_ns if e.mtime_ns is not None else -1, path_key)
             if col == 4:
-                return (e.status, e.rel_path_key)
-            return e.rel_path_key
+                return (e.status, path_key)
+            return path_key
 
         self._filtered.sort(key=_key, reverse=reverse)
 

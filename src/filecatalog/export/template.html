@@ -379,6 +379,19 @@
     return iso.replace("T", " ").replace(/\.\d+Z$/, " UTC").replace(/Z$/, " UTC");
   }
 
+  const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+  function compareNaturalPath(a, b) {
+    const pa = String(a || "").split("/");
+    const pb = String(b || "").split("/");
+    const len = Math.min(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const cmp = naturalCollator.compare(pa[i], pb[i]);
+      if (cmp !== 0) return cmp;
+    }
+    return pa.length - pb.length;
+  }
+
   function entryDir(relPath) {
     const idx = relPath.lastIndexOf("/");
     return idx === -1 ? "" : relPath.slice(0, idx);
@@ -403,7 +416,7 @@
     for (const s of DATA.sources || []) {
       const suffix = s.healthy ? "" : " (unresolved)";
       items.push({ label: s.label + suffix, sourceId: s.source_id, folder: "", depth: 1 });
-      const dirs = Array.from(foldersBySource.get(s.source_id) || []).sort((a, b) => a.localeCompare(b));
+      const dirs = Array.from(foldersBySource.get(s.source_id) || []).sort(compareNaturalPath);
       for (const d of dirs) {
         const depth = 1 + d.split("/").length;
         const name = d.split("/").pop();
@@ -481,12 +494,12 @@
 
     const sortMode = sortEl.value;
     list.sort((a, b) => {
-      if (sortMode === "name_asc") return a.rel_path_display.localeCompare(b.rel_path_display);
-      if (sortMode === "name_desc") return b.rel_path_display.localeCompare(a.rel_path_display);
-      if (sortMode === "modified_desc") return (b.mtime_ns || 0) - (a.mtime_ns || 0);
-      if (sortMode === "modified_asc") return (a.mtime_ns || 0) - (b.mtime_ns || 0);
-      if (sortMode === "size_desc") return (b.size_bytes || 0) - (a.size_bytes || 0);
-      if (sortMode === "size_asc") return (a.size_bytes || 0) - (b.size_bytes || 0);
+      if (sortMode === "name_asc") return compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      if (sortMode === "name_desc") return compareNaturalPath(b.rel_path_display, a.rel_path_display);
+      if (sortMode === "modified_desc") return ((b.mtime_ns || 0) - (a.mtime_ns || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      if (sortMode === "modified_asc") return ((a.mtime_ns || 0) - (b.mtime_ns || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      if (sortMode === "size_desc") return ((b.size_bytes || 0) - (a.size_bytes || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      if (sortMode === "size_asc") return ((a.size_bytes || 0) - (b.size_bytes || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
       return 0;
     });
     return list;
