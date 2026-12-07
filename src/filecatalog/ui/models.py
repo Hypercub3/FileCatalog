@@ -100,6 +100,9 @@ class CatalogTableModel(QAbstractTableModel):
     def visible_entries(self) -> list[EntryRecord]:
         return list(self._filtered)
 
+    def all_entries(self) -> list[EntryRecord]:
+        return list(self._all_entries)
+
     def _rebuild(self) -> None:
         self.beginResetModel()
         out: list[EntryRecord] = []

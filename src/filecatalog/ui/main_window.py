@@ -371,6 +371,8 @@ class MainWindow(QMainWindow):
         self.folder_tree = QTreeWidget(self.splitter)
         self.folder_tree.setHeaderLabel("Sources & Folders")
         self.folder_tree.currentItemChanged.connect(self._on_tree_selection_changed)
+        self.folder_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.folder_tree.customContextMenuRequested.connect(self._on_folder_tree_context_menu)
         self.splitter.addWidget(self.folder_tree)
 
         # --- Center Pane: Virtualized TableView ---
@@ -1629,6 +1631,765 @@ class MainWindow(QMainWindow):
                 self.folder_tree.scrollToItem(found)
                 return True
         return False
+
+    # --- Folder Tree Context Menu (All Folders / Source Root / Subfolder) ---
+
+    def _resolve_folder_path(self, source_id: str, rel_folder: str) -> Optional[Path]:
+        res = self.resolved_sources.get(source_id)
+        if res is None or not res.is_healthy or res.resolved_path is None:
+            return None
+        if not rel_folder:
+            return res.resolved_path
+        return res.resolved_path / Path(*rel_folder.split("/"))
+
+    def _entries_for_folder_scope(
+        self,
+        source_id: Optional[str],
+        rel_folder: str,
+        *,
+        include_subfolders: bool = True,
+    ) -> list[EntryRecord]:
+        entries = self.table_model.all_entries()
+        if source_id is None:
+            return entries
+        out: list[EntryRecord] = []
+        prefix = rel_folder + "/" if rel_folder else ""
+        for e in entries:
+            if e.source_id != source_id:
+                continue
+            d = _entry_dir(e.rel_path_display)
+            if rel_folder == "":
+                if include_subfolders or d == "":
+                    out.append(e)
+            elif include_subfolders:
+                if d == rel_folder or d.startswith(prefix):
+                    out.append(e)
+            else:
+                if d == rel_folder:
+                    out.append(e)
+        return out
+
+    def _set_subtree_expanded(self, item: QTreeWidgetItem, expanded: bool) -> None:
+        item.setExpanded(expanded)
+        for i in range(item.childCount()):
+            self._set_subtree_expanded(item.child(i), expanded)
+
+    def _collapse_all_folders_keeping_root(self) -> None:
+        for i in range(self.folder_tree.topLevelItemCount()):
+            top = self.folder_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                self._set_subtree_expanded(top.child(j), False)
+            top.setExpanded(True)
+
+    def reset_all_filters(self) -> None:
+        self.search_edit.blockSignals(True)
+        self.status_combo.blockSignals(True)
+        self.subfolders_cb.blockSignals(True)
+        try:
+            self.search_edit.clear()
+            present_idx = self.status_combo.findData("present")
+            if present_idx >= 0:
+                self.status_combo.setCurrentIndex(present_idx)
+            self.subfolders_cb.setChecked(True)
+            self._active_extension_filter = None
+            self.ext_filter_btn.setVisible(False)
+        finally:
+            self.search_edit.blockSignals(False)
+            self.status_combo.blockSignals(False)
+            self.subfolders_cb.blockSignals(False)
+        self._on_filters_changed()
+        self.statusBar().showMessage("Reset all filters.", 3000)
+
+    def rename_source_label(
+        self, source_id: str, new_label: Optional[str] = None
+    ) -> bool:
+        if self.catalog_dir is None or self.cfg is None:
+            return False
+        src = self.cfg.get_source(source_id)
+        if src is None:
+            return False
+        if new_label is None:
+            entered, ok = QInputDialog.getText(
+                self,
+                "Rename Source Label",
+                "Source label (catalog display name only; folder on disk is never renamed):",
+                text=src.label,
+            )
+            if not ok:
+                return False
+            new_label = entered
+        cleaned = (new_label or "").strip()
+        if not cleaned or cleaned == src.label:
+            return False
+        src.label = cleaned
+        save_config(self.catalog_dir, self.cfg)
+        self.resolved_sources = resolve_all_sources(self.catalog_dir, self.cfg)
+        self.reload_from_db()
+        self._html_debounce.start()
+        self.statusBar().showMessage(f"Renamed source label to '{cleaned}'.", 3500)
+        return True
+
+    def exclude_folder_name_globally(
+        self, folder_name: str, *, confirm: bool = True
+    ) -> int:
+        if self.catalog_dir is None or self.cfg is None:
+            return 0
+        cleaned = (folder_name or "").strip()
+        if not cleaned:
+            return 0
+        existing_cf = {d.strip().casefold() for d in self.cfg.excluded_dirs}
+        if cleaned.casefold() in existing_cf:
+            self.statusBar().showMessage(
+                f"Folder name '{cleaned}' is already in Excluded Directories.", 3000
+            )
+            return 0
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                "Exclude Folder Name Globally",
+                f"Add '{cleaned}' to Excluded Directories?\n\n"
+                "Any folder named this anywhere in your catalog sources will be skipped on future "
+                "scans, and matching catalog entries will be marked as excluded. Source files on "
+                "disk are never modified.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return 0
+        self.cfg.excluded_dirs.append(cleaned)
+        save_config(self.catalog_dir, self.cfg)
+        rules = ScanRules.from_config(self.cfg)
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                marked = repo.mark_entries_excluded_by_rules(rules)
+        finally:
+            conn.close()
+        self.reload_from_db()
+        self._html_debounce.start()
+        self.statusBar().showMessage(
+            f"Excluded folder name '{cleaned}' globally; marked {marked} entry/entries excluded.",
+            4000,
+        )
+        return marked
+
+    def _on_folder_tree_context_menu(self, pos) -> None:
+        if self.catalog_dir is None or self.cfg is None:
+            return
+        item = self.folder_tree.itemAt(pos)
+        if item is None:
+            return
+        self.folder_tree.setCurrentItem(item)
+        menu = self.build_folder_context_menu(item)
+        menu.exec(self.folder_tree.viewport().mapToGlobal(pos))
+
+    def _add_menu_header(self, menu: QMenu, text: str) -> QAction:
+        header_act = QAction(text.replace("&", "&&"), menu)
+        header_act.setEnabled(False)
+        hdr_font = QFont(header_act.font())
+        hdr_font.setBold(True)
+        header_act.setFont(hdr_font)
+        menu.addAction(header_act)
+        menu.addSeparator()
+        return header_act
+
+    def _format_scope_header(
+        self, title: str, entries: Sequence[EntryRecord], *, scope_note: str = ""
+    ) -> str:
+        n = len(entries)
+        known_sizes = [e.size_bytes for e in entries if e.size_bytes is not None]
+        detail_bits = [f"{n} file{'s' if n != 1 else ''}"]
+        if known_sizes:
+            detail_bits.append(f"{format_size(sum(known_sizes))} total")
+        if scope_note:
+            detail_bits.append(scope_note)
+        return f"{title} — " + ", ".join(detail_bits)
+
+    def build_folder_context_menu(self, item: QTreeWidgetItem) -> QMenu:
+        """Build a context menu tailored to All Folders, a Source Root, or a Subfolder node."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        source_id: Optional[str] = None
+        rel_folder: str = ""
+        if isinstance(data, tuple) and len(data) == 2:
+            source_id, rel_folder = data[0], data[1]
+
+        scan_busy = self._is_scan_running()
+        include_sub = self.subfolders_cb.isChecked()
+        scope_note = "incl. subfolders" if include_sub else "direct only"
+
+        # --- Case 1: 'All Folders' Root Node ---
+        if source_id is None:
+            all_entries = self.table_model.all_entries()
+            present_all = [e for e in all_entries if e.status == "present"]
+            title = self.cfg.title if self.cfg else "All Folders"
+            self._add_menu_header(menu, self._format_scope_header(title, all_entries))
+
+            act_scan = menu.addAction("Scan Catalog Now")
+            act_scan.setEnabled(not scan_busy)
+            if scan_busy:
+                act_scan.setToolTip("Wait for or cancel the running scan job first")
+            act_scan.triggered.connect(lambda _checked=False: self.start_scan(deep=False))
+
+            act_deep = menu.addAction("Verify All Hashes (Deep Scan)")
+            act_deep.setEnabled(not scan_busy)
+            if scan_busy:
+                act_deep.setToolTip("Wait for or cancel the running scan job first")
+            act_deep.triggered.connect(lambda _checked=False: self.start_scan(deep=True))
+
+            act_regen_all = menu.addAction("Regenerate AI (All)…")
+            act_regen_all.setEnabled(not scan_busy and bool(present_all))
+            if scan_busy:
+                act_regen_all.setToolTip("Wait for or cancel the running scan job first")
+            elif not present_all:
+                act_regen_all.setToolTip("No present files in catalog")
+            act_regen_all.triggered.connect(lambda _checked=False: self.start_regenerate_all())
+
+            menu.addSeparator()
+
+            act_sources = menu.addAction("Manage Sources…")
+            act_sources.triggered.connect(lambda _checked=False: self.open_sources_dialog())
+
+            has_unresolved = any(not res.is_healthy for res in self.resolved_sources.values())
+            act_reconn = menu.addAction("Reconnect Sources…")
+            act_reconn.setEnabled(has_unresolved)
+            if not has_unresolved:
+                act_reconn.setToolTip("All active sources are currently connected")
+            act_reconn.triggered.connect(lambda _checked=False: self.open_reconnect_dialog())
+
+            act_rules = menu.addAction("Rules && AI Settings…")
+            act_rules.triggered.connect(lambda _checked=False: self.open_rules_ai_dialog())
+
+            act_moves = menu.addAction("Move Reviews && Undo…")
+            act_moves.triggered.connect(lambda _checked=False: self.open_moves_dialog())
+
+            menu.addSeparator()
+
+            act_exp_html = menu.addAction("Export HTML Catalog Now")
+            act_exp_html.triggered.connect(lambda _checked=False: self.export_html_now())
+
+            act_open_html = menu.addAction("Open HTML Catalog")
+            act_open_html.triggered.connect(lambda _checked=False: self.open_html_catalog())
+
+            menu.addSeparator()
+
+            act_exp_all = menu.addAction("Expand All")
+            act_exp_all.triggered.connect(lambda _checked=False: self.folder_tree.expandAll())
+
+            act_col_all = menu.addAction("Collapse All")
+            act_col_all.triggered.connect(
+                lambda _checked=False: self._collapse_all_folders_keeping_root()
+            )
+
+            act_reset_filt = menu.addAction("Reset All Filters")
+            act_reset_filt.triggered.connect(lambda _checked=False: self.reset_all_filters())
+            return menu
+
+        # Shared calculations for Source Root and Subfolder nodes
+        src = self.cfg.get_source(source_id) if self.cfg else None
+        res = self.resolved_sources.get(source_id)
+        is_source_root = rel_folder == ""
+        scope_entries = self._entries_for_folder_scope(
+            source_id, rel_folder, include_subfolders=include_sub
+        )
+        present_entries = [e for e in scope_entries if e.status == "present"]
+        non_present_entries = [e for e in scope_entries if e.status != "present"]
+        missing_entries = [e for e in scope_entries if e.status == "missing"]
+        ai_error_entries = [e for e in scope_entries if e.ai_last_error]
+        resettable_ai_entries = [
+            e for e in scope_entries if e.description_source != "metadata" or e.ai_last_error
+        ]
+        resolved_folder = self._resolve_folder_path(source_id, rel_folder)
+        source_labels = {s.source_id: s.label for s in self.cfg.sources} if self.cfg else {}
+
+        # --- Case 2: Source Root Node ---
+        if is_source_root:
+            src_label = src.label if src is not None else source_id[:6]
+            self._add_menu_header(
+                menu,
+                self._format_scope_header(src_label, scope_entries, scope_note=scope_note),
+            )
+
+            act_open_src = menu.addAction("Open Source Folder in File Explorer")
+            can_open_src = bool(
+                src is not None
+                and src.active
+                and resolved_folder is not None
+                and resolved_folder.is_dir()
+            )
+            act_open_src.setEnabled(can_open_src)
+            if not can_open_src:
+                if src is not None and not src.active:
+                    act_open_src.setToolTip("Source has been removed from this catalog")
+                elif resolved_folder is None:
+                    act_open_src.setToolTip("Source unresolved — reconnect first")
+                else:
+                    act_open_src.setToolTip("Source folder does not exist on disk")
+            else:
+                act_open_src.triggered.connect(
+                    lambda _checked=False, p=resolved_folder: self._reveal_in_explorer(
+                        [p], select_single=False
+                    )
+                )
+
+            copy_menu = menu.addMenu("Copy")
+            copy_menu.setToolTipsVisible(True)
+            root_path_str = (
+                str(resolved_folder)
+                if resolved_folder is not None
+                else (src.confirmed_abs if src is not None else "")
+            )
+            act_cp_root = copy_menu.addAction("Source Root Path")
+            act_cp_root.setEnabled(bool(root_path_str))
+            act_cp_root.triggered.connect(
+                lambda _checked=False, txt=root_path_str: self._copy_to_clipboard(
+                    txt, "Copied source root path to clipboard"
+                )
+            )
+            act_cp_lbl = copy_menu.addAction("Source Label")
+            act_cp_lbl.triggered.connect(
+                lambda _checked=False, txt=src_label: self._copy_to_clipboard(
+                    txt, "Copied source label to clipboard"
+                )
+            )
+            copy_menu.addSeparator()
+            act_cp_files = copy_menu.addAction("File List (Relative Paths)")
+            act_cp_files.setEnabled(bool(scope_entries))
+            if not scope_entries:
+                act_cp_files.setToolTip("No cataloged files in this scope")
+            act_cp_files.triggered.connect(
+                lambda _checked=False, es=list(scope_entries): self._copy_to_clipboard(
+                    "\n".join(e.rel_path_display for e in es),
+                    f"Copied {len(es)} relative path(s) to clipboard",
+                )
+            )
+            act_cp_md = copy_menu.addAction("Markdown Summary")
+            act_cp_md.setEnabled(bool(scope_entries))
+            if not scope_entries:
+                act_cp_md.setToolTip("No cataloged files in this scope")
+            act_cp_md.triggered.connect(
+                lambda _checked=False, es=list(scope_entries), sl=dict(source_labels): self._copy_to_clipboard(
+                    format_entries_markdown(es, sl),
+                    f"Copied Markdown summary for {len(es)} file(s)",
+                )
+            )
+
+            menu.addSeparator()
+
+            n_scope = len(scope_entries)
+            act_upd = menu.addAction(
+                f"Update All Files in Source ({n_scope})"
+                if include_sub
+                else f"Update Direct Files in Source ({n_scope})"
+            )
+            act_upd.setEnabled(not scan_busy and bool(scope_entries))
+            if scan_busy:
+                act_upd.setToolTip("Wait for or cancel the running scan job first")
+            elif not scope_entries:
+                act_upd.setToolTip("No cataloged files in this scope")
+            act_upd.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
+                    deep=False, no_ai=False, entry_ids=ids
+                )
+            )
+
+            act_ver = menu.addAction(f"Verify Hashes in Source ({n_scope})")
+            act_ver.setEnabled(not scan_busy and bool(scope_entries))
+            if scan_busy:
+                act_ver.setToolTip("Wait for or cancel the running scan job first")
+            elif not scope_entries:
+                act_ver.setToolTip("No cataloged files in this scope")
+            act_ver.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
+                    deep=True, no_ai=True, entry_ids=ids
+                )
+            )
+
+            act_regen = menu.addAction(
+                f"Regenerate AI Descriptions in Source ({len(present_entries)} present)…"
+                if present_entries
+                else "Regenerate AI Descriptions in Source…"
+            )
+            act_regen.setEnabled(not scan_busy and bool(present_entries))
+            if scan_busy:
+                act_regen.setToolTip("Wait for or cancel the running scan job first")
+            elif not present_entries:
+                act_regen.setToolTip("No present files in this scope")
+            act_regen.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in present_entries]: self.start_regenerate_selected(
+                    entry_ids=ids
+                )
+            )
+
+            act_clr_err = menu.addAction(
+                f"Clear AI Errors in Source ({len(ai_error_entries)})"
+                if ai_error_entries
+                else "Clear AI Errors in Source"
+            )
+            act_clr_err.setEnabled(bool(ai_error_entries))
+            if not ai_error_entries:
+                act_clr_err.setToolTip("No AI errors in this source scope")
+            act_clr_err.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in ai_error_entries]: self.clear_selected_ai_errors(
+                    ids
+                )
+            )
+
+            act_reset_ai = menu.addAction(
+                f"Reset Source to Metadata Only ({len(resettable_ai_entries)})…"
+                if resettable_ai_entries
+                else "Reset Source to Metadata Only…"
+            )
+            act_reset_ai.setEnabled(bool(resettable_ai_entries))
+            if not resettable_ai_entries:
+                act_reset_ai.setToolTip("All files in this scope are already metadata-only")
+            act_reset_ai.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in resettable_ai_entries]: self.reset_selected_to_metadata(
+                    ids
+                )
+            )
+
+            menu.addSeparator()
+
+            act_notes = menu.addAction(f"Edit Notes for Source Files ({n_scope})…")
+            act_notes.setEnabled(bool(scope_entries))
+            if not scope_entries:
+                act_notes.setToolTip("No cataloged files in this scope")
+            act_notes.triggered.connect(
+                lambda _checked=False, es=list(scope_entries): self.edit_notes_for_entries(es)
+            )
+
+            act_export = menu.addAction(f"Export Source Entries ({n_scope})…")
+            act_export.setEnabled(bool(scope_entries))
+            if not scope_entries:
+                act_export.setToolTip("No cataloged files in this scope")
+            act_export.triggered.connect(
+                lambda _checked=False, es=list(scope_entries): self.export_selected_entries(es)
+            )
+
+            menu.addSeparator()
+
+            act_reconn = menu.addAction("Reconnect Source…")
+            is_active_src = bool(src is not None and src.active)
+            act_reconn.setEnabled(is_active_src)
+            if not is_active_src:
+                act_reconn.setToolTip("Source has been removed from this catalog")
+            act_reconn.triggered.connect(lambda _checked=False: self.open_reconnect_dialog())
+
+            act_rename = menu.addAction("Rename Source Label…")
+            act_rename.setEnabled(src is not None)
+            act_rename.triggered.connect(
+                lambda _checked=False, sid=source_id: self.rename_source_label(sid)
+            )
+
+            act_manage = menu.addAction("Manage Sources…")
+            act_manage.triggered.connect(lambda _checked=False: self.open_sources_dialog())
+
+            act_hist = menu.addAction(
+                f"Check for Historical Moves ({len(missing_entries)} missing)…"
+                if missing_entries
+                else "Check for Historical Moves…"
+            )
+            act_hist.setEnabled(bool(missing_entries))
+            if not missing_entries:
+                act_hist.setToolTip("No missing entries in this source scope")
+            act_hist.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in missing_entries]: self.check_historical_moves_for_entries(
+                    ids
+                )
+            )
+
+            act_rm = menu.addAction(
+                f"Remove Non-Present Entries in Source ({len(non_present_entries)})…"
+                if non_present_entries
+                else "Remove Non-Present Entries in Source…"
+            )
+            act_rm.setEnabled(bool(non_present_entries))
+            if not non_present_entries:
+                act_rm.setToolTip(
+                    "No missing, excluded, or source-removed entries in this scope "
+                    "(source files are never deleted)"
+                )
+            act_rm.triggered.connect(
+                lambda _checked=False, ids=[e.entry_id for e in non_present_entries]: self.remove_entries_from_catalog(
+                    ids
+                )
+            )
+
+            menu.addSeparator()
+
+            has_children = item.childCount() > 0
+            act_exp = menu.addAction("Expand All Subfolders")
+            act_exp.setEnabled(has_children)
+            if not has_children:
+                act_exp.setToolTip("This source has no cataloged subfolders")
+            act_exp.triggered.connect(
+                lambda _checked=False, it=item: self._set_subtree_expanded(it, True)
+            )
+
+            act_col = menu.addAction("Collapse All Subfolders")
+            act_col.setEnabled(has_children)
+            if not has_children:
+                act_col.setToolTip("This source has no cataloged subfolders")
+            act_col.triggered.connect(
+                lambda _checked=False, it=item: self._set_subtree_expanded(it, False)
+            )
+
+            act_inc_sub = menu.addAction("Include Subfolders")
+            act_inc_sub.setCheckable(True)
+            act_inc_sub.setChecked(include_sub)
+            act_inc_sub.toggled.connect(self.subfolders_cb.setChecked)
+            return menu
+
+        # --- Case 3: Subfolder Node ---
+        folder_name = rel_folder.rsplit("/", 1)[-1]
+        self._add_menu_header(
+            menu,
+            self._format_scope_header(folder_name, scope_entries, scope_note=scope_note),
+        )
+
+        act_open_fld = menu.addAction("Open in File Explorer")
+        can_open_fld = bool(resolved_folder is not None and resolved_folder.is_dir())
+        act_open_fld.setEnabled(can_open_fld)
+        if not can_open_fld:
+            act_open_fld.setToolTip(
+                "Source unresolved — reconnect first"
+                if resolved_folder is None
+                else "Folder does not currently exist on disk"
+            )
+        else:
+            act_open_fld.triggered.connect(
+                lambda _checked=False, p=resolved_folder: self._reveal_in_explorer(
+                    [p], select_single=False
+                )
+            )
+
+        copy_menu = menu.addMenu("Copy")
+        copy_menu.setToolTipsVisible(True)
+
+        act_cp_full = copy_menu.addAction("Full Folder Path")
+        act_cp_full.setEnabled(resolved_folder is not None)
+        if resolved_folder is None:
+            act_cp_full.setToolTip("Source unresolved — reconnect first")
+        else:
+            act_cp_full.triggered.connect(
+                lambda _checked=False, txt=str(resolved_folder): self._copy_to_clipboard(
+                    txt, "Copied full folder path to clipboard"
+                )
+            )
+
+        act_cp_rel = copy_menu.addAction("Relative Folder Path")
+        act_cp_rel.triggered.connect(
+            lambda _checked=False, txt=rel_folder: self._copy_to_clipboard(
+                txt, "Copied relative folder path to clipboard"
+            )
+        )
+
+        act_cp_name = copy_menu.addAction("Folder Name")
+        act_cp_name.triggered.connect(
+            lambda _checked=False, txt=folder_name: self._copy_to_clipboard(
+                txt, "Copied folder name to clipboard"
+            )
+        )
+
+        copy_menu.addSeparator()
+
+        act_cp_files = copy_menu.addAction("File List (Relative Paths)")
+        act_cp_files.setEnabled(bool(scope_entries))
+        if not scope_entries:
+            act_cp_files.setToolTip("No cataloged files in this folder scope")
+        act_cp_files.triggered.connect(
+            lambda _checked=False, es=list(scope_entries): self._copy_to_clipboard(
+                "\n".join(e.rel_path_display for e in es),
+                f"Copied {len(es)} relative path(s) to clipboard",
+            )
+        )
+
+        act_cp_md = copy_menu.addAction("Markdown Summary")
+        act_cp_md.setEnabled(bool(scope_entries))
+        if not scope_entries:
+            act_cp_md.setToolTip("No cataloged files in this folder scope")
+        act_cp_md.triggered.connect(
+            lambda _checked=False, es=list(scope_entries), sl=dict(source_labels): self._copy_to_clipboard(
+                format_entries_markdown(es, sl),
+                f"Copied Markdown summary for {len(es)} file(s)",
+            )
+        )
+
+        menu.addSeparator()
+
+        # Scan & AI (Folder Scope)
+        n_scope = len(scope_entries)
+        act_upd = menu.addAction(f"Update Files in Folder ({n_scope})")
+        act_upd.setEnabled(not scan_busy and bool(scope_entries))
+        if scan_busy:
+            act_upd.setToolTip("Wait for or cancel the running scan job first")
+        elif not scope_entries:
+            act_upd.setToolTip("No cataloged files in this folder scope")
+        act_upd.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
+                deep=False, no_ai=False, entry_ids=ids
+            )
+        )
+
+        act_ver = menu.addAction(f"Verify Hashes in Folder ({n_scope})")
+        act_ver.setEnabled(not scan_busy and bool(scope_entries))
+        if scan_busy:
+            act_ver.setToolTip("Wait for or cancel the running scan job first")
+        elif not scope_entries:
+            act_ver.setToolTip("No cataloged files in this folder scope")
+        act_ver.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
+                deep=True, no_ai=True, entry_ids=ids
+            )
+        )
+
+        act_regen = menu.addAction(
+            f"Regenerate AI Descriptions in Folder ({len(present_entries)} present)…"
+            if present_entries
+            else "Regenerate AI Descriptions in Folder…"
+        )
+        act_regen.setEnabled(not scan_busy and bool(present_entries))
+        if scan_busy:
+            act_regen.setToolTip("Wait for or cancel the running scan job first")
+        elif not present_entries:
+            act_regen.setToolTip("No present files in this folder scope")
+        act_regen.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in present_entries]: self.start_regenerate_selected(
+                entry_ids=ids
+            )
+        )
+
+        act_clr_err = menu.addAction(
+            f"Clear AI Errors in Folder ({len(ai_error_entries)})"
+            if ai_error_entries
+            else "Clear AI Errors in Folder"
+        )
+        act_clr_err.setEnabled(bool(ai_error_entries))
+        if not ai_error_entries:
+            act_clr_err.setToolTip("No AI errors in this folder scope")
+        act_clr_err.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in ai_error_entries]: self.clear_selected_ai_errors(
+                ids
+            )
+        )
+
+        act_reset_ai = menu.addAction(
+            f"Reset Folder to Metadata Only ({len(resettable_ai_entries)})…"
+            if resettable_ai_entries
+            else "Reset Folder to Metadata Only…"
+        )
+        act_reset_ai.setEnabled(bool(resettable_ai_entries))
+        if not resettable_ai_entries:
+            act_reset_ai.setToolTip("All files in this folder scope are already metadata-only")
+        act_reset_ai.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in resettable_ai_entries]: self.reset_selected_to_metadata(
+                ids
+            )
+        )
+
+        menu.addSeparator()
+
+        act_notes = menu.addAction(f"Edit Notes for Files in Folder ({n_scope})…")
+        act_notes.setEnabled(bool(scope_entries))
+        if not scope_entries:
+            act_notes.setToolTip("No cataloged files in this folder scope")
+        act_notes.triggered.connect(
+            lambda _checked=False, es=list(scope_entries): self.edit_notes_for_entries(es)
+        )
+
+        act_export = menu.addAction(f"Export Folder Entries ({n_scope})…")
+        act_export.setEnabled(bool(scope_entries))
+        if not scope_entries:
+            act_export.setToolTip("No cataloged files in this folder scope")
+        act_export.triggered.connect(
+            lambda _checked=False, es=list(scope_entries): self.export_selected_entries(es)
+        )
+
+        menu.addSeparator()
+
+        # Catalog Maintenance (Catalog-Only)
+        safe_rel = rel_folder.replace("&", "&&")
+        safe_name = folder_name.replace("&", "&&")
+
+        act_excl_rel = menu.addAction(f"Exclude Folder from Catalog ({safe_rel})…")
+        act_excl_rel.triggered.connect(
+            lambda _checked=False, rf=rel_folder: self.exclude_containing_folders([rf])
+        )
+
+        act_excl_global = menu.addAction(f"Exclude Folder Name Globally ({safe_name})…")
+        act_excl_global.triggered.connect(
+            lambda _checked=False, fn=folder_name: self.exclude_folder_name_globally(fn)
+        )
+
+        act_hist = menu.addAction(
+            f"Check for Historical Moves ({len(missing_entries)} missing)…"
+            if missing_entries
+            else "Check for Historical Moves…"
+        )
+        act_hist.setEnabled(bool(missing_entries))
+        if not missing_entries:
+            act_hist.setToolTip("No missing entries in this folder scope")
+        act_hist.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in missing_entries]: self.check_historical_moves_for_entries(
+                ids
+            )
+        )
+
+        act_rm = menu.addAction(
+            f"Remove Non-Present Entries from Catalog Database ({len(non_present_entries)})…"
+            if non_present_entries
+            else "Remove Non-Present Entries from Catalog Database…"
+        )
+        act_rm.setEnabled(bool(non_present_entries))
+        if not non_present_entries:
+            act_rm.setToolTip(
+                "No missing, excluded, or source-removed entries in this folder scope "
+                "(source files are never deleted)"
+            )
+        act_rm.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in non_present_entries]: self.remove_entries_from_catalog(
+                ids
+            )
+        )
+
+        menu.addSeparator()
+
+        # Tree & View
+        has_children = item.childCount() > 0
+        act_exp = menu.addAction("Expand Subfolders")
+        act_exp.setEnabled(has_children)
+        if not has_children:
+            act_exp.setToolTip("This folder has no cataloged subfolders")
+        act_exp.triggered.connect(
+            lambda _checked=False, it=item: self._set_subtree_expanded(it, True)
+        )
+
+        act_col = menu.addAction("Collapse Subfolders")
+        act_col.setEnabled(has_children)
+        if not has_children:
+            act_col.setToolTip("This folder has no cataloged subfolders")
+        act_col.triggered.connect(
+            lambda _checked=False, it=item: self._set_subtree_expanded(it, False)
+        )
+
+        act_inc_sub = menu.addAction("Include Subfolders")
+        act_inc_sub.setCheckable(True)
+        act_inc_sub.setChecked(include_sub)
+        act_inc_sub.toggled.connect(self.subfolders_cb.setChecked)
+
+        act_direct = menu.addAction("Show Only Direct Files")
+        act_direct.setEnabled(include_sub)
+        if not include_sub:
+            act_direct.setToolTip("Already showing only direct files in this folder")
+        act_direct.triggered.connect(
+            lambda _checked=False: self.subfolders_cb.setChecked(False)
+        )
+
+        return menu
 
     # --- Inspector & Non-Blocking Note Editing ---
 
