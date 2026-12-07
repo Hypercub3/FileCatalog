@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -219,7 +220,23 @@ class MainWindow(QMainWindow):
 
         self._build_menus_and_toolbar()
         self._build_central_ui()
-        self.setStatusBar(QStatusBar(self))
+        status_bar = QStatusBar(self)
+        self.setStatusBar(status_bar)
+
+        # Persistent right-side status bar indicator for active background jobs
+        self.job_status_widget = QWidget(status_bar)
+        job_layout = QHBoxLayout(self.job_status_widget)
+        job_layout.setContentsMargins(6, 0, 4, 0)
+        job_layout.setSpacing(6)
+        self.job_progress_bar = QProgressBar(self.job_status_widget)
+        self.job_progress_bar.setRange(0, 0)  # indeterminate activity bar
+        self.job_progress_bar.setTextVisible(False)
+        self.job_progress_bar.setFixedSize(90, 14)
+        self.job_status_label = QLabel("", self.job_status_widget)
+        job_layout.addWidget(self.job_progress_bar)
+        job_layout.addWidget(self.job_status_label)
+        self.job_status_widget.setVisible(False)
+        status_bar.addPermanentWidget(self.job_status_widget)
 
         # Ctrl+S saves note immediately
         save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
@@ -2576,13 +2593,26 @@ class MainWindow(QMainWindow):
             return None
         return self.session_keys.get(self.cfg.provider)
 
+    def _set_active_job_status(self, text: Optional[str]) -> None:
+        if text:
+            self.job_status_label.setText(text)
+            self.job_status_widget.setVisible(True)
+        else:
+            self.job_status_label.setText("")
+            self.job_status_widget.setVisible(False)
+
+    def _on_scan_progress(self, msg: str) -> None:
+        self._set_active_job_status(msg)
+        self.statusBar().showMessage(msg)
+
     def _launch_worker(self, worker: ScanWorker, label: str) -> None:
         if self._scan_worker is not None and self._scan_worker.isRunning():
             QMessageBox.information(self, "Job In Progress", "Wait for or cancel the current scan job first.")
             return
         self._scan_worker = worker
         self.act_cancel.setEnabled(True)
-        worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+        self._set_active_job_status(label)
+        worker.progress.connect(self._on_scan_progress)
         worker.catalog_updated.connect(self._on_scan_catalog_updated)
         worker.finished_summary.connect(self._on_scan_finished)
         worker.failed.connect(self._on_scan_failed)
@@ -2726,11 +2756,13 @@ class MainWindow(QMainWindow):
     def cancel_running_job(self) -> None:
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.cancel()
+            self._set_active_job_status("Cancelling background job…")
             self.statusBar().showMessage("Cancelling background job…")
 
     def _on_scan_finished(self, summary: ScanSummary) -> None:
         self._scan_worker = None
         self.act_cancel.setEnabled(False)
+        self._set_active_job_status(None)
         if self.catalog_dir is not None:
             self.cfg = load_config(self.catalog_dir)
             self.resolved_sources = resolve_all_sources(self.catalog_dir, self.cfg)
@@ -2767,6 +2799,7 @@ class MainWindow(QMainWindow):
     def _on_scan_failed(self, err: str) -> None:
         self._scan_worker = None
         self.act_cancel.setEnabled(False)
+        self._set_active_job_status(None)
         QMessageBox.warning(self, "Background Job Error", err)
         self.statusBar().showMessage(f"Job error: {err}")
 

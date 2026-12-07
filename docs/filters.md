@@ -76,6 +76,7 @@ Excludes files or directories matching shell-style wildcard patterns (`fnmatch`)
 - **Normalization & matching:** Backslashes (`\`) are normalized to forward slashes (`/`) and matched case-insensitively. Every pattern is tested against **both**:
   1. The **basename** of the file or folder (e.g., `~$*` excludes Word lock files in every folder; `temp*` prunes any directory starting with `temp`).
   2. The **source-relative path** (e.g., `secret/*` excludes everything inside the top-level `secret` folder; `archive/2024/*.zip` excludes `.zip` files under `archive/2024`).
+- **Quick exclusions from the Desktop UI:** Right-clicking files in the table (**Exclude from Catalog → Add Path(s) to Excluded Globs / Exclude Extension(s) / Exclude Containing Folder(s)**) or folders in the tree (**Exclude Folder from Catalog** / **Exclude Folder Name Globally**) appends escaped patterns to `excluded_globs` (or folder names to `excluded_dirs`), saves `catalog.json`, and immediately marks matching `present` entries as `excluded`.
 
 ---
 
@@ -142,6 +143,11 @@ Filters entries by their current catalog lifecycle state:
 - **Include Subfolders** *(Desktop)* / **Subfolders** *(HTML)*:
   - **Checked *(default)*:** Shows files in the selected folder and all nested subfolders beneath it.
   - **Unchecked:** Shows only direct child files inside the selected folder.
+
+### Quick Extension Filter *(Desktop Manager)*
+
+- Right-clicking one or more rows in the file table and choosing **Filter to Selected Extension(s)** restricts the view to entries with those extensions and displays a removable filter chip in the top filter bar.
+- Click the extension filter chip (or choose **Clear Extension Filter** from the table context menu, or **Reset All Filters** from the **All Folders** tree context menu) to clear it.
 
 ### Search Bar
 

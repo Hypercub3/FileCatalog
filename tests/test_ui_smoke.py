@@ -75,8 +75,17 @@ def test_main_window_browse_search_and_nonblocking_note_save_during_slow_scan(
         return real_walk(*args, **kwargs)
 
     with mock.patch.object(engine_mod, "walk_source", side_effect=slow_walk):
+        assert not win.job_status_widget.isVisible()
         win.start_scan(deep=False, no_ai=True)
         assert scan_entered.wait(timeout=3.0), "Background scan never started"
+        assert win.job_status_widget.isVisible()
+        assert win.job_status_label.text() != ""
+
+        # Switching filters/folders updates the left status message,
+        # but the persistent job indicator must remain visible!
+        win._on_filters_changed()
+        assert win.job_status_widget.isVisible()
+        assert win.job_status_label.text() != ""
 
         # Save a note WHILE the background scan is actively running!
         win.note_edit.setPlainText("Saved non-blocking during slow scan!")
@@ -96,6 +105,7 @@ def test_main_window_browse_search_and_nonblocking_note_save_during_slow_scan(
         # Now let scan finish and verify note is preserved after Phase 3 commit!
         release_scan.set()
         qtbot.waitUntil(lambda: win._scan_worker is None, timeout=8000)
+        assert not win.job_status_widget.isVisible()
 
     conn = connect(cat)
     try:
