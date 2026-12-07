@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from filecatalog.config import atomic_write_json, load_config
 from filecatalog.scanner.engine import ScanSummary
-from filecatalog.ui.theme import apply_system_theme
+from filecatalog.ui.theme import apply_system_theme, get_app_icon
 from filecatalog.ui.workers import ScanWorker
 
 
@@ -111,7 +111,9 @@ class WatcherWindow(QMainWindow):
         )
 
     def _setup_tray(self) -> None:
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        icon = get_app_icon()
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
         self.tray_icon = QSystemTrayIcon(icon, self)
         menu = QMenu()
 

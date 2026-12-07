@@ -35,7 +35,7 @@ version = {attr = "filecatalog.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-filecatalog = ["db/*.sql", "export/*.html"]
+filecatalog = ["db/*.sql", "export/*.html", "ui/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -67,9 +67,14 @@ win_version = (
     else None
 )
 
+ICON_FILE = SRC / "filecatalog" / "ui" / "assets" / "filecatalog.ico"
+APP_ICON = str(ICON_FILE) if ICON_FILE.is_file() else None
+
 datas = [
     (str(SRC / "filecatalog" / "db" / "schema.sql"), "filecatalog/db"),
     (str(SRC / "filecatalog" / "export" / "template.html"), "filecatalog/export"),
+    (str(SRC / "filecatalog" / "ui" / "assets" / "filecatalog.ico"), "filecatalog/ui/assets"),
+    (str(SRC / "filecatalog" / "ui" / "assets" / "filecatalog.png"), "filecatalog/ui/assets"),
 ]
 
 excludes = [
@@ -137,6 +142,7 @@ if ONEFILE:
         strip=False,
         upx=False,
         console=True,
+        icon=APP_ICON,
         version=win_version,
     )
     exe_gui = EXE(
@@ -151,6 +157,7 @@ if ONEFILE:
         strip=False,
         upx=False,
         console=False,
+        icon=APP_ICON,
         version=win_version,
     )
 else:
@@ -165,6 +172,7 @@ else:
         strip=False,
         upx=False,
         console=True,
+        icon=APP_ICON,
         version=win_version,
     )
     exe_gui = EXE(
@@ -178,6 +186,7 @@ else:
         strip=False,
         upx=False,
         console=False,
+        icon=APP_ICON,
         version=win_version,
     )
     coll = COLLECT(

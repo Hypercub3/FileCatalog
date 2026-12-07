@@ -3,9 +3,26 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
+
+
+def get_app_icon() -> QIcon:
+    """Load the bundled FileCatalog application icon (supports source and PyInstaller builds)."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        meipass = Path(sys._MEIPASS) / "filecatalog" / "ui" / "assets"
+        candidates.extend([meipass / "filecatalog.ico", meipass / "filecatalog.png"])
+    local_assets = Path(__file__).resolve().parent / "assets"
+    candidates.extend([local_assets / "filecatalog.ico", local_assets / "filecatalog.png"])
+    for path in candidates:
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    return QIcon()
 
 
 def is_dark_mode(app: QApplication | None = None) -> bool:
@@ -76,6 +93,9 @@ def _build_light_palette() -> QPalette:
 def apply_system_theme(app: QApplication) -> None:
     """Apply Fusion style and system light/dark palette, and follow live OS theme changes."""
     app.setStyle("Fusion")
+    icon = get_app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
 
     def _sync(*_args) -> None:
         dark = is_dark_mode(app)
