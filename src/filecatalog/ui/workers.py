@@ -21,6 +21,7 @@ class ScanWorker(QThread):
     """Runs full scan, update_selected, or regenerate_ai off the UI thread."""
 
     progress = Signal(str)
+    catalog_updated = Signal()
     finished_summary = Signal(object)  # ScanSummary
     failed = Signal(str)
 
@@ -32,6 +33,7 @@ class ScanWorker(QThread):
         deep: bool = False,
         no_ai: bool = False,
         entry_ids: Optional[Sequence[str]] = None,
+        source_ids: Optional[Sequence[str]] = None,
         session_api_key: Optional[str] = None,
         export_html: bool = True,
         parent=None,
@@ -42,6 +44,7 @@ class ScanWorker(QThread):
         self.deep = deep
         self.no_ai = no_ai
         self.entry_ids = list(entry_ids) if entry_ids is not None else None
+        self.source_ids = list(source_ids) if source_ids is not None else None
         self.session_api_key = session_api_key
         self.export_html = export_html
         self.cancel_event = threading.Event()
@@ -60,6 +63,7 @@ class ScanWorker(QThread):
                     session_api_key=self.session_api_key,
                     cancel_event=self.cancel_event,
                     progress_cb=self.progress.emit,
+                    on_commit_cb=self.catalog_updated.emit,
                     export_html=self.export_html,
                 )
             elif self.mode == "regenerate_ai":
@@ -68,15 +72,18 @@ class ScanWorker(QThread):
                     session_api_key=self.session_api_key,
                     cancel_event=self.cancel_event,
                     progress_cb=self.progress.emit,
+                    on_commit_cb=self.catalog_updated.emit,
                     export_html=self.export_html,
                 )
             else:
                 summary = engine.run_scan(
                     deep=self.deep,
                     no_ai=self.no_ai,
+                    source_ids=self.source_ids,
                     session_api_key=self.session_api_key,
                     cancel_event=self.cancel_event,
                     progress_cb=self.progress.emit,
+                    on_commit_cb=self.catalog_updated.emit,
                     export_html=self.export_html,
                 )
             self.finished_summary.emit(summary)

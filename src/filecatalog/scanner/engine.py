@@ -1,4 +1,4 @@
-"""Three-phase non-blocking scan engine: Inspect -> AI Enrichment -> Atomic Commit."""
+"""Three-phase non-blocking scan engine: Inspect -> Up-Front Commit -> Incremental AI Enrichment."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ class PendingAIResult:
 
 @dataclass
 class PreparedChange:
-    """In-memory inspection result for one file before Phase 2 (AI) and Phase 3 (Commit)."""
+    """In-memory inspection result for one file before commit and incremental AI enrichment."""
 
     source_id: str
     observed: ObservedFile
@@ -142,6 +142,7 @@ class PreparedChange:
     extraction_note: Optional[str] = None
     prior_sample: Optional[str] = None
     ai_result: Optional[PendingAIResult] = None
+    committed_entry_id: Optional[str] = None
 
 
 def _default_resolve_sources(
@@ -198,9 +199,10 @@ def _try_run_ai_enrichment(
     force_regenerate: bool = False,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
+    on_item_done: Optional[Callable[[PreparedChange], None]] = None,
     summary: ScanSummary,
 ) -> None:
-    """Phase 2: Run AI enrichment (or description reuse) lock-free when AI layer is installed."""
+    """Run AI enrichment (or description reuse) lock-free, invoking on_item_done after each item."""
     targets = [p for p in prepared_items if p.needs_ai]
     if not targets:
         return
@@ -254,10 +256,11 @@ def _try_run_ai_enrichment(
 
         # 1. Check description reuse first (if enabled and not explicit regeneration)
         if cfg.reuse_descriptions and not force_regenerate and obs.sha256:
+            exclude_id = item.committed_entry_id or (item.existing.entry_id if item.existing else None)
             reused = repo.find_reusable_description(
                 obs.sha256,
                 settings_fp,
-                exclude_entry_id=item.existing.entry_id if item.existing else None,
+                exclude_entry_id=exclude_id,
             )
             if reused is not None:
                 clean_desc = strip_changes_section(reused["description"])
@@ -275,6 +278,8 @@ def _try_run_ai_enrichment(
                     reused_from_utc=reused["observed_utc"],
                 )
                 summary.ai_reused += 1
+                if on_item_done is not None:
+                    on_item_done(item)
                 continue
 
         if stop_api_calls:
@@ -327,6 +332,8 @@ def _try_run_ai_enrichment(
                 ai_changes_excerpt=changes_excerpt,
             )
             summary.ai_updated += 1
+            if on_item_done is not None:
+                on_item_done(item)
         except ScanCancelled:
             raise
         except AITerminalError as exc:
@@ -338,6 +345,8 @@ def _try_run_ai_enrichment(
                 description_source="metadata",
                 ai_last_error=err_msg,
             )
+            if on_item_done is not None:
+                on_item_done(item)
             stop_api_calls = True
         except Exception as exc:
             err_msg = f"Unexpected AI error: {type(exc).__name__}"
@@ -348,6 +357,8 @@ def _try_run_ai_enrichment(
                 description_source="metadata",
                 ai_last_error=err_msg,
             )
+            if on_item_done is not None:
+                on_item_done(item)
             stop_api_calls = True
 
 
@@ -378,9 +389,11 @@ class ScanEngine:
         *,
         deep: bool = False,
         no_ai: bool = False,
+        source_ids: Optional[Sequence[str]] = None,
         session_api_key: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        on_commit_cb: Optional[Callable[[], None]] = None,
         lock_timeout: float = 0.0,
         export_html: bool = True,
     ) -> ScanSummary:
@@ -412,13 +425,20 @@ class ScanEngine:
             return summary
 
         conn = None
+        committed_any = False
         try:
             conn = connect(self.catalog_dir)
             repo = CatalogRepository(conn)
             rules = ScanRules.from_config(cfg)
 
-            # Resolve active sources
+            # Resolve active sources (optionally filtered to specific source_ids)
             resolved_roots = _default_resolve_sources(self.catalog_dir, cfg, conn=conn)
+            source_id_filter = set(source_ids) if source_ids is not None else None
+            target_sources = [
+                src
+                for src in cfg.active_sources()
+                if source_id_filter is None or src.source_id in source_id_filter
+            ]
 
             # ---- PHASE 1: Inspect & Hash (Lock-Free) ----
             walk_results: dict[str, WalkResult] = {}
@@ -426,7 +446,7 @@ class ScanEngine:
             prepared_by_source: dict[str, list[PreparedChange]] = {}
             all_prepared: list[PreparedChange] = []
 
-            for src in cfg.active_sources():
+            for src in target_sources:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ScanCancelled("Scan cancelled before source traversal.")
 
@@ -552,28 +572,15 @@ class ScanEngine:
 
                 prepared_by_source[src.source_id] = src_prepared
 
-            # ---- PHASE 2: AI Enrichment (Lock-Free) ----
-            if not no_ai:
-                _try_run_ai_enrichment(
-                    cfg,
-                    repo,
-                    all_prepared,
-                    session_api_key=session_api_key,
-                    force_regenerate=False,
-                    cancel_event=cancel_event,
-                    progress_cb=progress_cb,
-                    summary=summary,
-                )
-
             if cancel_event is not None and cancel_event.is_set():
                 raise ScanCancelled("Scan cancelled before commit.")
 
-            # ---- PHASE 3: Atomic Commit (Short SQLite Write Transaction) ----
+            # ---- PHASE 2: Up-Front Commit of Discovered Files & Structural Changes ----
             commit_utc = utc_now_iso()
             touched_entry_ids: set[str] = set()
 
             with immediate_transaction(conn):
-                # 3a. Move detection before inserting brand-new additions
+                # 2a. Move detection before inserting brand-new additions
                 auto_linked_new_keys: set[tuple[str, str]] = set()
                 auto_linked_orig_ids: set[str] = set()
                 pending_review_pairs: list[dict[str, Any]] = []
@@ -600,13 +607,31 @@ class ScanEngine:
                 except ImportError:
                     pass
 
-                # 3b. Apply observed files
+                # 2b. Apply observed files (metadata/placeholders committed immediately)
                 newly_created_entry_ids: dict[tuple[str, str], str] = {}
 
                 for src_id, items in prepared_by_source.items():
                     for pc in items:
                         obs = pc.observed
                         if (src_id, obs.rel_path_key) in auto_linked_new_keys:
+                            moved_entry = repo.get_entry_by_path(src_id, obs.rel_path_display)
+                            if moved_entry is not None:
+                                pc.committed_entry_id = moved_entry.entry_id
+                                if not no_ai and (
+                                    moved_entry.description_source == "metadata"
+                                    or (obs.sha256 and obs.sha256 != moved_entry.ai_described_sha256)
+                                ):
+                                    pc.needs_ai = True
+                                    if (
+                                        obs.sha256
+                                        and moved_entry.ai_described_sha256
+                                        and obs.sha256 != moved_entry.ai_described_sha256
+                                    ):
+                                        pc.prior_sample = moved_entry.prior_sample
+                                else:
+                                    pc.needs_ai = False
+                            else:
+                                pc.needs_ai = False
                             continue
 
                         if pc.change_kind == "locked":
@@ -651,20 +676,21 @@ class ScanEngine:
                                     ai_model=entry.ai_model,
                                     ai_settings_fp=entry.ai_settings_fp,
                                     reused_from_path=entry.reused_from_path,
-                                    reused_from_utc=(
-                                        pc.ai_result.reused_from_utc if pc.ai_result else None
-                                    ),
+                                    reused_from_utc=None,
                                 )
                             )
+                            pc.committed_entry_id = entry.entry_id
                             newly_created_entry_ids[(src_id, obs.rel_path_key)] = entry.entry_id
                             touched_entry_ids.add(entry.entry_id)
                             summary.added += 1
 
                         elif pc.existing is not None:
-                            # Refresh live row in case user edited note during Phase 1/2!
+                            # Refresh live row in case user edited note during Phase 1!
                             live = repo.get_entry(pc.existing.entry_id)
                             if live is None:
+                                pc.needs_ai = False
                                 continue
+                            pc.committed_entry_id = live.entry_id
 
                             if pc.change_kind == "unchanged":
                                 live.last_seen_utc = commit_utc
@@ -672,13 +698,7 @@ class ScanEngine:
                                 if obs.ntfs_volume_serial is not None:
                                     live.ntfs_volume_serial = obs.ntfs_volume_serial
                                     live.ntfs_file_id = obs.ntfs_file_id
-                                ai_changed = self._apply_ai_result(live, pc)
                                 repo.upsert_entry(live)
-                                if ai_changed:
-                                    repo.add_revision(
-                                        self._make_revision(live, commit_utc, "ai_updated", pc)
-                                    )
-                                    touched_entry_ids.add(live.entry_id)
                                 summary.unchanged += 1
 
                             elif pc.change_kind == "renamed_case":
@@ -686,7 +706,6 @@ class ScanEngine:
                                 live.extension = obs.extension
                                 live.last_seen_utc = commit_utc
                                 live.last_warning = None
-                                self._apply_ai_result(live, pc)
                                 repo.upsert_entry(live)
                                 repo.add_revision(
                                     self._make_revision(live, commit_utc, "renamed_case", pc)
@@ -713,7 +732,6 @@ class ScanEngine:
                                 live.ntfs_file_id = obs.ntfs_file_id
                                 live.last_seen_utc = commit_utc
                                 live.last_warning = None
-                                self._apply_ai_result(live, pc)
                                 repo.upsert_entry(live)
                                 rev = self._make_revision(live, commit_utc, "edited", pc)
                                 rev.returned_to_utc = returned_to_utc
@@ -736,7 +754,6 @@ class ScanEngine:
                                 live.ntfs_file_id = obs.ntfs_file_id
                                 live.last_seen_utc = commit_utc
                                 live.last_warning = None
-                                self._apply_ai_result(live, pc)
                                 repo.upsert_entry(live)
                                 repo.add_revision(
                                     self._make_revision(live, commit_utc, "restored", pc)
@@ -744,8 +761,8 @@ class ScanEngine:
                                 touched_entry_ids.add(live.entry_id)
                                 summary.restored += 1
 
-                # 3c. Mark unvisited records missing/excluded ONLY for cleanly traversed sources
-                for src in cfg.active_sources():
+                # 2c. Mark unvisited records missing/excluded ONLY for cleanly traversed sources
+                for src in target_sources:
                     wres = walk_results.get(src.source_id)
                     if wres is None:
                         continue
@@ -812,7 +829,7 @@ class ScanEngine:
                         root_fp=root_fp,
                     )
 
-                # 3d. Insert any deferred move review rows now that new entries exist in DB
+                # 2d. Insert any deferred move review rows now that new entries exist in DB
                 if pending_review_pairs:
                     try:
                         from filecatalog.moves.detector import insert_deferred_reviews
@@ -827,9 +844,35 @@ class ScanEngine:
                     except ImportError:
                         pass
 
-                # 3e. Sync FTS5 for all modified entries
+                # 2e. Sync FTS5 for all modified entries
                 for eid in touched_entry_ids:
                     repo.sync_fts_entry(eid)
+
+            if touched_entry_ids:
+                committed_any = True
+                if on_commit_cb is not None:
+                    on_commit_cb()
+
+            # ---- PHASE 3: Incremental AI Enrichment (Lock-Free HTTP + Per-Item Commit) ----
+            if not no_ai:
+                def _on_ai_item(item: PreparedChange) -> None:
+                    nonlocal committed_any
+                    if self._commit_ai_item(conn, repo, item):
+                        committed_any = True
+                        if on_commit_cb is not None:
+                            on_commit_cb()
+
+                _try_run_ai_enrichment(
+                    cfg,
+                    repo,
+                    all_prepared,
+                    session_api_key=session_api_key,
+                    force_regenerate=False,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    on_item_done=_on_ai_item,
+                    summary=summary,
+                )
 
             if export_html:
                 _try_export_html(self.catalog_dir)
@@ -840,6 +883,8 @@ class ScanEngine:
             return summary
 
         except ScanCancelled:
+            if export_html and committed_any:
+                _try_export_html(self.catalog_dir)
             summary.cancelled = True
             summary.finished_utc = utc_now_iso()
             summary.exit_code = 130
@@ -865,6 +910,7 @@ class ScanEngine:
         session_api_key: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        on_commit_cb: Optional[Callable[[], None]] = None,
         export_html: bool = True,
     ) -> ScanSummary:
         """Recheck only the captured entry_ids against disk; never alter scan_sources."""
@@ -881,6 +927,7 @@ class ScanEngine:
 
         with ScanLock(self.catalog_dir, timeout_seconds=2.0):
             conn = connect(self.catalog_dir)
+            committed_any = False
             try:
                 repo = CatalogRepository(conn)
                 prepared: list[PreparedChange] = []
@@ -961,21 +1008,14 @@ class ScanEngine:
                             image_jpeg_bytes=img,
                             extraction_note=note,
                             prior_sample=prior,
+                            committed_entry_id=entry.entry_id,
                         )
                     )
 
-                if not no_ai:
-                    _try_run_ai_enrichment(
-                        cfg,
-                        repo,
-                        prepared,
-                        session_api_key=session_api_key,
-                        force_regenerate=False,
-                        cancel_event=cancel_event,
-                        progress_cb=progress_cb,
-                        summary=summary,
-                    )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ScanCancelled("Cancelled before commit.")
 
+                # Commit observed filesystem metadata/status changes up front
                 commit_utc = utc_now_iso()
                 touched: set[str] = set()
                 with immediate_transaction(conn):
@@ -984,7 +1024,9 @@ class ScanEngine:
                             continue
                         live = repo.get_entry(pc.existing.entry_id)
                         if live is None:
+                            pc.needs_ai = False
                             continue
+                        pc.committed_entry_id = live.entry_id
                         obs = pc.observed
                         if pc.change_kind in ("locked", "unstable"):
                             conn.execute(
@@ -1012,7 +1054,6 @@ class ScanEngine:
                             live.mtime_ns = obs.mtime_ns
                             live.last_seen_utc = commit_utc
                             live.last_warning = None
-                            self._apply_ai_result(live, pc)
                             repo.upsert_entry(live)
                             rev = self._make_revision(live, commit_utc, "edited", pc)
                             rev.returned_to_utc = returned_to_utc
@@ -1026,7 +1067,6 @@ class ScanEngine:
                             live.mtime_ns = obs.mtime_ns
                             live.last_seen_utc = commit_utc
                             live.last_warning = None
-                            self._apply_ai_result(live, pc)
                             repo.upsert_entry(live)
                             repo.add_revision(self._make_revision(live, commit_utc, "restored", pc))
                             touched.add(live.entry_id)
@@ -1034,13 +1074,7 @@ class ScanEngine:
                         else:
                             live.last_seen_utc = commit_utc
                             live.last_warning = None
-                            ai_changed = self._apply_ai_result(live, pc)
                             repo.upsert_entry(live)
-                            if ai_changed:
-                                repo.add_revision(
-                                    self._make_revision(live, commit_utc, "ai_updated", pc)
-                                )
-                                touched.add(live.entry_id)
                             summary.unchanged += 1
 
                     for eid, target_status in (
@@ -1080,6 +1114,31 @@ class ScanEngine:
                     for eid in touched:
                         repo.sync_fts_entry(eid)
 
+                if touched:
+                    committed_any = True
+                    if on_commit_cb is not None:
+                        on_commit_cb()
+
+                if not no_ai:
+                    def _on_ai_item(item: PreparedChange) -> None:
+                        nonlocal committed_any
+                        if self._commit_ai_item(conn, repo, item):
+                            committed_any = True
+                            if on_commit_cb is not None:
+                                on_commit_cb()
+
+                    _try_run_ai_enrichment(
+                        cfg,
+                        repo,
+                        prepared,
+                        session_api_key=session_api_key,
+                        force_regenerate=False,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        on_item_done=_on_ai_item,
+                        summary=summary,
+                    )
+
                 if export_html:
                     _try_export_html(self.catalog_dir)
 
@@ -1087,6 +1146,8 @@ class ScanEngine:
                 summary.exit_code = 2 if summary.warnings else 0
                 return summary
             except ScanCancelled:
+                if export_html and committed_any:
+                    _try_export_html(self.catalog_dir)
                 summary.cancelled = True
                 summary.finished_utc = utc_now_iso()
                 summary.exit_code = 130
@@ -1101,6 +1162,7 @@ class ScanEngine:
         session_api_key: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        on_commit_cb: Optional[Callable[[], None]] = None,
         export_html: bool = True,
     ) -> ScanSummary:
         """Force fresh AI calls for eligible present entries, bypassing ai_limit and reuse."""
@@ -1114,6 +1176,7 @@ class ScanEngine:
 
         with ScanLock(self.catalog_dir, timeout_seconds=2.0):
             conn = connect(self.catalog_dir)
+            committed_any = False
             try:
                 repo = CatalogRepository(conn)
                 if entry_ids is None:
@@ -1161,8 +1224,16 @@ class ScanEngine:
                             image_jpeg_bytes=img,
                             extraction_note=note,
                             prior_sample=None,
+                            committed_entry_id=entry.entry_id,
                         )
                     )
+
+                def _on_ai_item(item: PreparedChange) -> None:
+                    nonlocal committed_any
+                    if self._commit_ai_item(conn, repo, item, update_sample=True):
+                        committed_any = True
+                        if on_commit_cb is not None:
+                            on_commit_cb()
 
                 _try_run_ai_enrichment(
                     cfg,
@@ -1172,29 +1243,9 @@ class ScanEngine:
                     force_regenerate=True,
                     cancel_event=cancel_event,
                     progress_cb=progress_cb,
+                    on_item_done=_on_ai_item,
                     summary=summary,
                 )
-
-                commit_utc = utc_now_iso()
-                touched: set[str] = set()
-                with immediate_transaction(conn):
-                    for pc in prepared:
-                        if pc.existing is None or pc.ai_result is None:
-                            continue
-                        live = repo.get_entry(pc.existing.entry_id)
-                        if live is None:
-                            continue
-                        if pc.extracted_sample is not None:
-                            live.current_sample = pc.extracted_sample
-                        ai_changed = self._apply_ai_result(live, pc)
-                        repo.upsert_entry(live)
-                        if ai_changed:
-                            repo.add_revision(
-                                self._make_revision(live, commit_utc, "ai_updated", pc)
-                            )
-                        touched.add(live.entry_id)
-                    for eid in touched:
-                        repo.sync_fts_entry(eid)
 
                 if export_html:
                     _try_export_html(self.catalog_dir)
@@ -1203,12 +1254,41 @@ class ScanEngine:
                 summary.exit_code = 2 if summary.warnings else 0
                 return summary
             except ScanCancelled:
+                if export_html and committed_any:
+                    _try_export_html(self.catalog_dir)
                 summary.cancelled = True
                 summary.finished_utc = utc_now_iso()
                 summary.exit_code = 130
                 return summary
             finally:
                 conn.close()
+
+    def _commit_ai_item(
+        self,
+        conn,
+        repo: CatalogRepository,
+        pc: PreparedChange,
+        *,
+        update_sample: bool = False,
+    ) -> bool:
+        """Persist one completed AI result (or AI error) in a short SQLite transaction."""
+        entry_id = pc.committed_entry_id or (pc.existing.entry_id if pc.existing else None)
+        if not entry_id or pc.ai_result is None:
+            return False
+
+        ai_utc = utc_now_iso()
+        with immediate_transaction(conn):
+            live = repo.get_entry(entry_id)
+            if live is None:
+                return False
+            if update_sample and pc.extracted_sample is not None:
+                live.current_sample = pc.extracted_sample
+            ai_changed = self._apply_ai_result(live, pc)
+            repo.upsert_entry(live)
+            if ai_changed:
+                repo.add_revision(self._make_revision(live, ai_utc, "ai_updated", pc))
+            repo.sync_fts_entry(live.entry_id)
+        return True
 
     def _build_new_entry(self, pc: PreparedChange, commit_utc: str) -> EntryRecord:
         obs = pc.observed
@@ -1272,6 +1352,7 @@ class ScanEngine:
     def _make_revision(
         self, entry: EntryRecord, observed_utc: str, event_type: str, pc: PreparedChange
     ) -> RevisionRecord:
+        ai_matches_hash = bool(entry.sha256 and entry.ai_described_sha256 == entry.sha256)
         return RevisionRecord(
             rev_id=None,
             entry_id=entry.entry_id,
@@ -1288,7 +1369,7 @@ class ScanEngine:
             description_source=entry.description_source,
             ai_provider=entry.ai_provider,
             ai_model=entry.ai_model,
-            ai_settings_fp=entry.ai_settings_fp,
+            ai_settings_fp=entry.ai_settings_fp if ai_matches_hash else None,
             reused_from_path=entry.reused_from_path,
             reused_from_utc=pc.ai_result.reused_from_utc if pc.ai_result else None,
             ai_changes_excerpt=pc.ai_result.ai_changes_excerpt if pc.ai_result else None,

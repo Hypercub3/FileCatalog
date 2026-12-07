@@ -516,7 +516,7 @@ class CatalogRepository:
                 SELECT entry_id, rel_path_display, last_seen_utc, description,
                        ai_provider, ai_model, ai_settings_fp
                 FROM entries
-                WHERE sha256 = ? AND ai_settings_fp = ?
+                WHERE ai_described_sha256 = ? AND ai_settings_fp = ?
                   AND description_source IN ('ai', 'reused')
                   AND (ai_last_error IS NULL OR ai_last_error = '')
                   AND description != ''
@@ -532,7 +532,7 @@ class CatalogRepository:
                 SELECT entry_id, rel_path_display, last_seen_utc, description,
                        ai_provider, ai_model, ai_settings_fp
                 FROM entries
-                WHERE sha256 = ? AND ai_settings_fp = ?
+                WHERE ai_described_sha256 = ? AND ai_settings_fp = ?
                   AND description_source IN ('ai', 'reused')
                   AND (ai_last_error IS NULL OR ai_last_error = '')
                   AND description != ''

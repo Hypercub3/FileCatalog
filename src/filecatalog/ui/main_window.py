@@ -211,6 +211,12 @@ class MainWindow(QMainWindow):
         self._html_debounce.setInterval(800)
         self._html_debounce.timeout.connect(self._run_debounced_html_export)
 
+        # Debounced live reload timer for incremental commits during background scans
+        self._live_reload_debounce = QTimer(self)
+        self._live_reload_debounce.setSingleShot(True)
+        self._live_reload_debounce.setInterval(250)
+        self._live_reload_debounce.timeout.connect(self._on_live_reload_timeout)
+
         self._build_menus_and_toolbar()
         self._build_central_ui()
         self.setStatusBar(QStatusBar(self))
@@ -633,7 +639,7 @@ class MainWindow(QMainWindow):
         else:
             self.unresolved_banner.setVisible(False)
 
-    def reload_from_db(self) -> None:
+    def reload_from_db(self, *, preserve_note_edit: bool = False) -> None:
         if self.catalog_dir is None or self.cfg is None:
             return
         conn = connect(self.catalog_dir)
@@ -647,10 +653,18 @@ class MainWindow(QMainWindow):
         finally:
             conn.close()
 
-        if self._current_entry_id:
+        if self._current_entry_id and not (preserve_note_edit and self.note_edit.hasFocus()):
             self._load_inspector_for_entry(self._current_entry_id)
 
+    def _on_scan_catalog_updated(self) -> None:
+        if not self._live_reload_debounce.isActive():
+            self._live_reload_debounce.start()
+
+    def _on_live_reload_timeout(self) -> None:
+        self.reload_from_db(preserve_note_edit=True)
+
     def _rebuild_folder_tree(self, entries: list[EntryRecord]) -> None:
+        prev_scope = self._selected_tree_scope()
         self.folder_tree.blockSignals(True)
         self.folder_tree.clear()
 
@@ -671,6 +685,7 @@ class MainWindow(QMainWindow):
                 acc = f"{acc}/{p}" if acc else p
                 dirs_by_source[e.source_id].add(acc)
 
+        selected_item: Optional[QTreeWidgetItem] = root_all if prev_scope == (None, "") else None
         for src in self.cfg.sources:
             res = self.resolved_sources.get(src.source_id)
             suffix = ""
@@ -680,8 +695,11 @@ class MainWindow(QMainWindow):
                 suffix = f" [{res.state}]"
 
             src_item = QTreeWidgetItem([f"{src.label}{suffix}"])
-            src_item.setData(0, Qt.ItemDataRole.UserRole, (src.source_id, ""))
+            src_scope = (src.source_id, "")
+            src_item.setData(0, Qt.ItemDataRole.UserRole, src_scope)
             root_all.addChild(src_item)
+            if prev_scope == src_scope:
+                selected_item = src_item
 
             node_map: dict[str, QTreeWidgetItem] = {"": src_item}
             for d in sorted(dirs_by_source.get(src.source_id, set()), key=natural_path_sort_key):
@@ -689,12 +707,15 @@ class MainWindow(QMainWindow):
                 leaf = d.rsplit("/", 1)[-1]
                 parent_node = node_map.get(parent_dir, src_item)
                 child = QTreeWidgetItem([leaf])
-                child.setData(0, Qt.ItemDataRole.UserRole, (src.source_id, d))
+                child_scope = (src.source_id, d)
+                child.setData(0, Qt.ItemDataRole.UserRole, child_scope)
                 parent_node.addChild(child)
                 node_map[d] = child
+                if prev_scope == child_scope:
+                    selected_item = child
 
         root_all.setExpanded(True)
-        self.folder_tree.setCurrentItem(root_all)
+        self.folder_tree.setCurrentItem(selected_item or root_all)
         self.folder_tree.blockSignals(False)
 
     # --- Filtering, Search & Selection ---
@@ -1980,21 +2001,35 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
 
             n_scope = len(scope_entries)
-            act_upd = menu.addAction(
-                f"Update All Files in Source ({n_scope})"
-                if include_sub
-                else f"Update Direct Files in Source ({n_scope})"
-            )
-            act_upd.setEnabled(not scan_busy and bool(scope_entries))
-            if scan_busy:
-                act_upd.setToolTip("Wait for or cancel the running scan job first")
-            elif not scope_entries:
-                act_upd.setToolTip("No cataloged files in this scope")
-            act_upd.triggered.connect(
-                lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
-                    deep=False, no_ai=False, entry_ids=ids
+            if include_sub:
+                act_upd = menu.addAction(f"Update All Files in Source ({n_scope})")
+                act_upd.setEnabled(not scan_busy and can_open_src)
+                if scan_busy:
+                    act_upd.setToolTip("Wait for or cancel the running scan job first")
+                elif not can_open_src:
+                    if src is not None and not src.active:
+                        act_upd.setToolTip("Source has been removed from this catalog")
+                    elif resolved_folder is None:
+                        act_upd.setToolTip("Source unresolved — reconnect first")
+                    else:
+                        act_upd.setToolTip("Source folder does not exist on disk")
+                act_upd.triggered.connect(
+                    lambda _checked=False, sid=source_id: self.start_scan(
+                        deep=False, no_ai=False, source_ids=[sid]
+                    )
                 )
-            )
+            else:
+                act_upd = menu.addAction(f"Update Direct Files in Source ({n_scope})")
+                act_upd.setEnabled(not scan_busy and bool(scope_entries))
+                if scan_busy:
+                    act_upd.setToolTip("Wait for or cancel the running scan job first")
+                elif not scope_entries:
+                    act_upd.setToolTip("No cataloged files in this scope")
+                act_upd.triggered.connect(
+                    lambda _checked=False, ids=[e.entry_id for e in scope_entries]: self.start_update_selected(
+                        deep=False, no_ai=False, entry_ids=ids
+                    )
+                )
 
             act_ver = menu.addAction(f"Verify Hashes in Source ({n_scope})")
             act_ver.setEnabled(not scan_busy and bool(scope_entries))
@@ -2548,12 +2583,19 @@ class MainWindow(QMainWindow):
         self._scan_worker = worker
         self.act_cancel.setEnabled(True)
         worker.progress.connect(lambda msg: self.statusBar().showMessage(msg))
+        worker.catalog_updated.connect(self._on_scan_catalog_updated)
         worker.finished_summary.connect(self._on_scan_finished)
         worker.failed.connect(self._on_scan_failed)
         self.statusBar().showMessage(label)
         worker.start()
 
-    def start_scan(self, *, deep: bool = False, no_ai: bool = False) -> None:
+    def start_scan(
+        self,
+        *,
+        deep: bool = False,
+        no_ai: bool = False,
+        source_ids: Optional[Sequence[str]] = None,
+    ) -> None:
         if self.catalog_dir is None:
             return
         worker = ScanWorker(
@@ -2561,10 +2603,17 @@ class MainWindow(QMainWindow):
             mode="scan",
             deep=deep,
             no_ai=no_ai,
+            source_ids=source_ids,
             session_api_key=self._active_session_key(),
             parent=self,
         )
-        self._launch_worker(worker, "Running deep scan…" if deep else "Scanning catalog…")
+        if source_ids and self.cfg is not None and len(source_ids) == 1:
+            src = self.cfg.get_source(source_ids[0])
+            src_name = src.label if src is not None else source_ids[0]
+            label = f"Scanning {src_name}…"
+        else:
+            label = "Running deep scan…" if deep else "Scanning catalog…"
+        self._launch_worker(worker, label)
 
     def start_update_selected(
         self,
@@ -2692,7 +2741,19 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Scan Failed", summary.fatal_error)
             self.statusBar().showMessage(f"Scan failed: {summary.fatal_error}")
         elif summary.cancelled:
-            self.statusBar().showMessage("Scan cancelled.")
+            saved_parts: list[str] = []
+            if summary.added:
+                saved_parts.append(f"+{summary.added} added")
+            if summary.edited:
+                saved_parts.append(f"~{summary.edited} edited")
+            if summary.ai_updated:
+                saved_parts.append(f"{summary.ai_updated} AI updated")
+            if summary.ai_reused:
+                saved_parts.append(f"{summary.ai_reused} AI reused")
+            if saved_parts:
+                self.statusBar().showMessage(f"Scan cancelled (saved: {', '.join(saved_parts)}).")
+            else:
+                self.statusBar().showMessage("Scan cancelled.")
         else:
             msg = (
                 f"Done: +{summary.added} added, ~{summary.edited} edited, -{summary.missing} missing, "

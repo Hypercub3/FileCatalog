@@ -379,3 +379,109 @@ def test_dpapi_roundtrip_key_resolution_and_prompt_library(tmp_path: Path, monke
         provider="openrouter", model="m1", effective_instructions="x", sample_chars=12000, image_analysis=False
     )
     assert fp1 != fp2
+
+
+@respx.mock
+def test_scan_commits_files_upfront_and_preserves_ai_on_cancel(make_catalog, tmp_path: Path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
+    src, cat, cfg = make_catalog("upfront_cancel")
+    (src / "a.txt").write_text("alpha content", encoding="utf-8")
+    (src / "b.txt").write_text("beta content", encoding="utf-8")
+    (src / "c.txt").write_text("gamma content", encoding="utf-8")
+
+    cfg = load_config(cat)
+    cfg.model = "openai/gpt-4o-mini"
+    cfg.ai_limit = 0  # unlimited
+    save_config(cat, cfg)
+
+    cancel_event = threading.Event()
+    commit_events = 0
+    observed_mid_scan_counts: list[tuple[int, int]] = []
+    call_count = 0
+
+    def _ai_side_effect(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        # Check DB live during AI enrichment: all 3 files must ALREADY be committed!
+        mid_conn = connect(cat)
+        try:
+            entries = CatalogRepository(mid_conn).list_entries()
+            ai_done = sum(1 for e in entries if e.description_source == "ai")
+            observed_mid_scan_counts.append((len(entries), ai_done))
+        finally:
+            mid_conn.close()
+
+        if call_count == 2:
+            # Cancel after 2nd AI response returns -> 3rd file must not be called
+            cancel_event.set()
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": f"AI summary #{call_count}"}}]},
+        )
+
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=_ai_side_effect)
+
+    def _on_commit() -> None:
+        nonlocal commit_events
+        commit_events += 1
+
+    engine = ScanEngine(cat)
+    summary = engine.run_scan(
+        no_ai=False,
+        session_api_key="sk-test-1234",
+        cancel_event=cancel_event,
+        on_commit_cb=_on_commit,
+        export_html=False,
+    )
+
+    assert summary.cancelled is True
+    assert summary.exit_code == 130
+    assert summary.added == 3
+    assert summary.ai_updated == 2
+    assert call_count == 2
+    # Before call #1: 3 entries already committed, 0 AI done; before call #2: 3 entries, 1 AI already persisted!
+    assert observed_mid_scan_counts == [(3, 0), (3, 1)]
+    assert commit_events >= 3  # 1 upfront commit + 2 incremental AI commits
+
+    conn = connect(cat)
+    try:
+        entries = CatalogRepository(conn).list_entries()
+        assert len(entries) == 3
+        ai_entries = [e for e in entries if e.description_source == "ai"]
+        meta_entries = [e for e in entries if e.description_source == "metadata"]
+        assert len(ai_entries) == 2
+        assert len(meta_entries) == 1
+    finally:
+        conn.close()
+
+    # Also verify regenerate_ai preserves completed items on cancel
+    cancel_regen = threading.Event()
+    regen_calls = 0
+
+    def _regen_side_effect(_request: httpx.Request) -> httpx.Response:
+        nonlocal regen_calls
+        regen_calls += 1
+        if regen_calls == 1:
+            cancel_regen.set()
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": f"Regenerated #{regen_calls}"}}]},
+        )
+
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=_regen_side_effect)
+    s_regen = engine.regenerate_ai(
+        session_api_key="sk-test-1234",
+        cancel_event=cancel_regen,
+        export_html=False,
+    )
+    assert s_regen.cancelled is True
+    assert s_regen.ai_updated == 1
+
+    conn = connect(cat)
+    try:
+        entries = CatalogRepository(conn).list_entries()
+        assert any(e.description == "Regenerated #1" for e in entries)
+    finally:
+        conn.close()

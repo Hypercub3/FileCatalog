@@ -310,3 +310,64 @@ def test_folder_context_menu_subfolder_scope_exclusions_and_right_click(
     assert (src / "docs" / "build" / "out.txt").is_file()
     assert (src / "other" / "build" / "out2.txt").is_file()
     win.close()
+
+
+def test_update_all_files_in_source_loads_uncataloged_source(
+    make_catalog, qtbot, tmp_path: Path, monkeypatch
+):
+    from filecatalog.config import make_source_config, save_config
+
+    monkeypatch.setenv("FILECATALOG_DATA_DIR", str(tmp_path / "appdata"))
+    src1, cat, cfg = make_catalog("fld_src1")
+    (src1 / "existing.txt").write_text("already cataloged", encoding="utf-8")
+    ScanEngine(cat).run_scan(no_ai=True, export_html=False)
+
+    # Add a second source with files on disk that have never been scanned yet
+    src2 = tmp_path / "POSTED"
+    src2.mkdir()
+    (src2 / "post1.md").write_text("# Post 1", encoding="utf-8")
+    (src2 / "sub").mkdir()
+    (src2 / "sub" / "post2.txt").write_text("Post 2", encoding="utf-8")
+
+    cfg = load_config(cat)
+    src2_cfg = make_source_config(src2, cat, label="POSTED")
+    cfg.sources.append(src2_cfg)
+    save_config(cat, cfg)
+
+    win = MainWindow(catalog_dir=cat)
+    qtbot.addWidget(win)
+    root_all = win.folder_tree.topLevelItem(0)
+    posted_item = None
+    for i in range(root_all.childCount()):
+        ch = root_all.child(i)
+        if ch.data(0, Qt.ItemDataRole.UserRole) == (src2_cfg.source_id, ""):
+            posted_item = ch
+            break
+    assert posted_item is not None
+
+    menu = win.build_folder_context_menu(posted_item)
+    act_upd = _find_action(menu, "Update All Files in Source (0)")
+    assert act_upd.isEnabled()
+
+    with mock.patch.object(win, "start_scan") as mock_scan:
+        act_upd.trigger()
+        mock_scan.assert_called_once_with(deep=False, no_ai=False, source_ids=[src2_cfg.source_id])
+
+    # Running a source-scoped scan loads POSTED without disturbing src1
+    (src1 / "unscanned_in_src1.txt").write_text("should not be scanned yet", encoding="utf-8")
+    summary = ScanEngine(cat).run_scan(
+        no_ai=True, source_ids=[src2_cfg.source_id], export_html=False
+    )
+    assert summary.exit_code == 0
+    assert summary.added == 2
+
+    conn = connect(cat)
+    try:
+        repo = CatalogRepository(conn)
+        src1_paths = {e.rel_path_display for e in repo.list_entries(source_id=cfg.sources[0].source_id)}
+        src2_paths = {e.rel_path_display for e in repo.list_entries(source_id=src2_cfg.source_id)}
+        assert src1_paths == {"existing.txt"}
+        assert src2_paths == {"post1.md", "sub/post2.txt"}
+    finally:
+        conn.close()
+    win.close()
