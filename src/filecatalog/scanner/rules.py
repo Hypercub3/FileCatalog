@@ -93,3 +93,15 @@ def split_extension_input(raw: str) -> list[str]:
 
 def format_extension_list(exts: Iterable[str]) -> str:
     return ", ".join(normalize_extensions(list(exts)))
+
+
+def escape_glob_literal(path_str: str) -> str:
+    """Escape fnmatch wildcards (*, ?, [) so a relative file/folder path matches literally."""
+    norm = path_str.replace("\\", "/")
+    out: list[str] = []
+    for ch in norm:
+        if ch in ("*", "?", "["):
+            out.append(f"[{ch}]")
+        else:
+            out.append(ch)
+    return "".join(out)

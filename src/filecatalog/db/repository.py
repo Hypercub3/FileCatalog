@@ -273,6 +273,25 @@ class CatalogRepository:
         self.conn.execute("DELETE FROM entries_fts WHERE entry_id = ?", (entry_id,))
         self.conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
 
+    def purge_non_present_entries(self, entry_ids: Sequence[str]) -> int:
+        """Delete catalog entries (and move journal refs) for non-present entries only.
+
+        Never touches source files on disk. Present entries are defensively skipped.
+        """
+        deleted = 0
+        for eid in entry_ids:
+            entry = self.get_entry(eid)
+            if entry is None or entry.status == "present":
+                continue
+            self.conn.execute("DELETE FROM entries_fts WHERE entry_id = ?", (eid,))
+            self.conn.execute(
+                "DELETE FROM move_journal WHERE orig_entry_id = ? OR dest_entry_id = ?",
+                (eid, eid),
+            )
+            self.conn.execute("DELETE FROM entries WHERE entry_id = ?", (eid,))
+            deleted += 1
+        return deleted
+
     def update_note(self, entry_id: str, new_note: str, observed_utc: Optional[str] = None) -> EntryRecord:
         entry = self.get_entry(entry_id)
         if entry is None:
@@ -302,6 +321,149 @@ class CatalogRepository:
         )
         self.sync_fts_entry(entry_id)
         return entry
+
+    def bulk_update_notes(
+        self,
+        entry_ids: Sequence[str],
+        mode: str,
+        text: str = "",
+        observed_utc: Optional[str] = None,
+    ) -> int:
+        """Update catalog notes across multiple entries, recording a note_edited revision per change.
+
+        Supported modes: 'append', 'prepend', 'replace', 'clear'.
+        """
+        if mode not in ("append", "prepend", "replace", "clear"):
+            raise ValueError(f"Unsupported note edit mode: {mode!r}")
+        ts = observed_utc or utc_now_iso()
+        updated = 0
+        for eid in entry_ids:
+            entry = self.get_entry(eid)
+            if entry is None:
+                continue
+            existing = entry.note or ""
+            if mode == "clear":
+                new_note = ""
+            elif mode == "replace":
+                new_note = text
+            elif mode == "append":
+                if not text:
+                    continue
+                new_note = f"{existing}\n{text}" if existing else text
+            else:  # prepend
+                if not text:
+                    continue
+                new_note = f"{text}\n{existing}" if existing else text
+            if new_note == existing:
+                continue
+            self.update_note(eid, new_note, observed_utc=ts)
+            updated += 1
+        return updated
+
+    def clear_ai_errors(self, entry_ids: Sequence[str]) -> int:
+        """Clear ai_last_error on selected entries that currently have an AI error."""
+        cleared = 0
+        for eid in entry_ids:
+            entry = self.get_entry(eid)
+            if entry is None or not entry.ai_last_error:
+                continue
+            self.conn.execute(
+                "UPDATE entries SET ai_last_error = NULL WHERE entry_id = ?", (eid,)
+            )
+            cleared += 1
+        return cleared
+
+    def reset_to_metadata(
+        self,
+        entry_ids: Sequence[str],
+        placeholder_fn,
+        observed_utc: Optional[str] = None,
+    ) -> int:
+        """Reset selected entries' descriptions back to metadata-only placeholders."""
+        ts = observed_utc or utc_now_iso()
+        reset_count = 0
+        for eid in entry_ids:
+            entry = self.get_entry(eid)
+            if entry is None:
+                continue
+            if entry.description_source == "metadata" and not entry.ai_last_error:
+                continue
+            entry.description = placeholder_fn(
+                entry.rel_path_display,
+                entry.extension,
+                entry.size_bytes,
+                entry.mtime_ns,
+            )
+            entry.description_source = "metadata"
+            entry.ai_provider = None
+            entry.ai_model = None
+            entry.ai_described_sha256 = None
+            entry.ai_settings_fp = None
+            entry.ai_last_error = None
+            entry.reused_from_entry_id = None
+            entry.reused_from_rev_id = None
+            entry.reused_from_path = None
+            self.upsert_entry(entry)
+            self.add_revision(
+                RevisionRecord(
+                    rev_id=None,
+                    entry_id=entry.entry_id,
+                    observed_utc=ts,
+                    event_type="metadata_changed",
+                    observed_source_id=entry.source_id,
+                    observed_rel_path=entry.rel_path_display,
+                    status=entry.status,
+                    sha256=entry.sha256,
+                    size_bytes=entry.size_bytes,
+                    mtime_ns=entry.mtime_ns,
+                    note=entry.note,
+                    description=entry.description,
+                    description_source="metadata",
+                )
+            )
+            self.sync_fts_entry(entry.entry_id)
+            reset_count += 1
+        return reset_count
+
+    def mark_entries_excluded_by_rules(
+        self,
+        rules,
+        observed_utc: Optional[str] = None,
+    ) -> int:
+        """Mark any currently present entries that no longer match scan rules as excluded."""
+        ts = observed_utc or utc_now_iso()
+        present = self.list_entries(status="present")
+        count = 0
+        for entry in present:
+            if not rules.is_file_included(entry.rel_path_display):
+                entry.status = "excluded"
+                self.conn.execute(
+                    "UPDATE entries SET status = 'excluded' WHERE entry_id = ?",
+                    (entry.entry_id,),
+                )
+                self.add_revision(
+                    RevisionRecord(
+                        rev_id=None,
+                        entry_id=entry.entry_id,
+                        observed_utc=ts,
+                        event_type="excluded",
+                        observed_source_id=entry.source_id,
+                        observed_rel_path=entry.rel_path_display,
+                        status="excluded",
+                        sha256=entry.sha256,
+                        size_bytes=entry.size_bytes,
+                        mtime_ns=entry.mtime_ns,
+                        note=entry.note,
+                        description=entry.description,
+                        description_source=entry.description_source,
+                        ai_provider=entry.ai_provider,
+                        ai_model=entry.ai_model,
+                        ai_settings_fp=entry.ai_settings_fp,
+                    )
+                )
+                self.sync_fts_entry(entry.entry_id)
+                count += 1
+        return count
 
     # --- Revisions ---
 

@@ -128,9 +128,16 @@ class HistoricalMatchWorker(QThread):
     cancelled_sig = Signal()
     failed = Signal(str)
 
-    def __init__(self, catalog_dir: str | Path, parent=None) -> None:
+    def __init__(
+        self,
+        catalog_dir: str | Path,
+        *,
+        orig_entry_ids: Optional[Sequence[str]] = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.catalog_dir = Path(catalog_dir)
+        self.orig_entry_ids = list(orig_entry_ids) if orig_entry_ids is not None else None
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -144,6 +151,7 @@ class HistoricalMatchWorker(QThread):
             matches = find_historical_matches(
                 conn,
                 cfg,
+                orig_entry_ids=self.orig_entry_ids,
                 cancel_event=self.cancel_event,
                 progress_cb=self.progress.emit,
             )

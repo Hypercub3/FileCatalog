@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -41,7 +41,14 @@ from filecatalog.ui.workers import HistoricalMatchWorker
 class MovesDialog(QDialog):
     """Review pending move suggestions, search historical matches, approve, and undo links."""
 
-    def __init__(self, catalog_dir: Path, cfg: CatalogConfig, parent=None) -> None:
+    def __init__(
+        self,
+        catalog_dir: Path,
+        cfg: CatalogConfig,
+        *,
+        auto_search_orig_ids: Optional[Sequence[str]] = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.catalog_dir = catalog_dir
         self.cfg = cfg
@@ -61,7 +68,7 @@ class MovesDialog(QDialog):
 
         hist_bar = QHBoxLayout()
         self.find_hist_btn = QPushButton("Find Historical Matches", tab_pending)
-        self.find_hist_btn.clicked.connect(self._start_historical_search)
+        self.find_hist_btn.clicked.connect(lambda _checked=False: self._start_historical_search())
         self.cancel_hist_btn = QPushButton("Cancel Search", tab_pending)
         self.cancel_hist_btn.setEnabled(False)
         self.cancel_hist_btn.clicked.connect(self._cancel_historical_search)
@@ -138,6 +145,8 @@ class MovesDialog(QDialog):
         layout.addWidget(close_box)
 
         self._refresh_tables()
+        if auto_search_orig_ids:
+            self._start_historical_search(orig_entry_ids=list(auto_search_orig_ids))
 
     def _refresh_tables(self) -> None:
         conn = connect(self.catalog_dir)
@@ -204,6 +213,8 @@ class MovesDialog(QDialog):
         if batch.succeeded > 0:
             self.changed = True
         self._refresh_tables()
+        if auto_search_orig_ids:
+            self._start_historical_search(orig_entry_ids=list(auto_search_orig_ids))
         if batch.failed > 0:
             details = "\n".join(
                 f"• #{r.item_id}: {r.message}" for r in batch.results if not r.ok
@@ -258,16 +269,27 @@ class MovesDialog(QDialog):
             conn.close()
         self._report_batch("Undo Moves", batch)
 
-    def _start_historical_search(self) -> None:
+    def _start_historical_search(
+        self, *, orig_entry_ids: Optional[Sequence[str]] = None
+    ) -> None:
         if self._hist_worker is not None and self._hist_worker.isRunning():
             return
         self.find_hist_btn.setEnabled(False)
         self.cancel_hist_btn.setEnabled(True)
         self.hist_progress.setVisible(True)
         self.hist_progress.setRange(0, 0)
-        self.hist_status.setText("Searching historical revision hashes…")
+        if orig_entry_ids:
+            self.hist_status.setText(
+                f"Searching historical revision hashes for {len(orig_entry_ids)} selected missing file(s)…"
+            )
+        else:
+            self.hist_status.setText("Searching historical revision hashes…")
 
-        worker = HistoricalMatchWorker(self.catalog_dir, parent=self)
+        worker = HistoricalMatchWorker(
+            self.catalog_dir,
+            orig_entry_ids=orig_entry_ids,
+            parent=self,
+        )
         worker.progress.connect(self._on_hist_progress)
         worker.completed.connect(self._on_hist_done)
         worker.cancelled_sig.connect(self._on_hist_cancelled)
@@ -289,6 +311,8 @@ class MovesDialog(QDialog):
         self.hist_progress.setVisible(False)
         self.hist_status.setText(f"Found {len(matches)} historical match candidate(s).")
         self._refresh_tables()
+        if auto_search_orig_ids:
+            self._start_historical_search(orig_entry_ids=list(auto_search_orig_ids))
 
     def _on_hist_cancelled(self) -> None:
         self.find_hist_btn.setEnabled(True)

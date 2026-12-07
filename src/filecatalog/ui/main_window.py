@@ -7,12 +7,13 @@ import html
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -58,19 +59,28 @@ from filecatalog.config import (
 )
 from filecatalog.db.connection import connect, immediate_transaction
 from filecatalog.db.repository import CatalogRepository, EntryRecord, RevisionRecord
+from filecatalog.export.selection_export import (
+    export_entries_csv,
+    export_entries_html,
+    export_entries_json,
+    format_entries_markdown,
+    format_entries_tsv,
+)
 from filecatalog.paths import natural_path_sort_key, normalize_abs_path
-from filecatalog.scanner.engine import ScanSummary
+from filecatalog.scanner.engine import ScanSummary, format_metadata_placeholder
 from filecatalog.scanner.relocation import (
     ResolvedSource,
     persist_auto_rebound_sources,
     resolve_all_sources,
 )
+from filecatalog.scanner.rules import ScanRules, escape_glob_literal
+from filecatalog.ui.dialogs.batch_notes_dialog import BatchNotesDialog
 from filecatalog.ui.dialogs.moves_dialog import MovesDialog
 from filecatalog.ui.dialogs.preflight_dialog import PreflightRegenerateDialog
 from filecatalog.ui.dialogs.reconnect_dialog import ReconnectSourcesDialog
 from filecatalog.ui.dialogs.rules_ai_dialog import RulesAIDialog
 from filecatalog.ui.dialogs.sources_dialog import SourcesDialog
-from filecatalog.ui.models import CatalogTableModel, format_mtime, format_size
+from filecatalog.ui.models import CatalogTableModel, _entry_dir, format_mtime, format_size
 from filecatalog.ui.theme import apply_system_theme
 from filecatalog.ui.workers import HtmlExportWorker, ScanWorker
 
@@ -173,6 +183,11 @@ def clear_recent_catalogs() -> None:
 class MainWindow(QMainWindow):
     """Three-pane FileCatalog Desktop Manager."""
 
+    OPEN_FILES_CONFIRM_THRESHOLD = 5
+    MAX_EXPLORER_FOLDERS = 5
+    REGENERATE_PREFLIGHT_THRESHOLD = 5
+    MAX_EXCLUDE_EXTENSIONS = 3
+
     def __init__(self, catalog_dir: Optional[str | Path] = None, parent=None) -> None:
         super().__init__(parent)
         self.catalog_dir: Optional[Path] = None
@@ -183,6 +198,7 @@ class MainWindow(QMainWindow):
         self._scan_worker: Optional[ScanWorker] = None
         self._html_worker: Optional[HtmlExportWorker] = None
         self._current_entry_id: Optional[str] = None
+        self._active_extension_filter: Optional[set[str]] = None
         self._full_history_expanded = False
         self._related_expanded = False
 
@@ -340,6 +356,12 @@ class MainWindow(QMainWindow):
         self.subfolders_cb.setChecked(True)
         self.subfolders_cb.toggled.connect(self._on_filters_changed)
         top_bar.addWidget(self.subfolders_cb)
+
+        self.ext_filter_btn = QPushButton("", central)
+        self.ext_filter_btn.setToolTip("Click to clear active extension filter")
+        self.ext_filter_btn.setVisible(False)
+        self.ext_filter_btn.clicked.connect(self.clear_extension_filter)
+        top_bar.addWidget(self.ext_filter_btn)
         outer.addLayout(top_bar)
 
         # 3-Pane Splitter
@@ -368,6 +390,8 @@ class MainWindow(QMainWindow):
         )
         self.table_view.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table_view.doubleClicked.connect(self._on_table_double_clicked)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._on_table_context_menu)
         self.splitter.addWidget(self.table_view)
 
         # --- Right Pane: Inspector ---
@@ -515,6 +539,8 @@ class MainWindow(QMainWindow):
 
         self.catalog_dir = cat_abs
         self.cfg = cfg
+        self._active_extension_filter = None
+        self.ext_filter_btn.setVisible(False)
         self.resolved_sources = resolve_all_sources(cat_abs, cfg)
 
         conn = connect(cat_abs)
@@ -705,20 +731,50 @@ class MainWindow(QMainWindow):
             status=status,
             include_subfolders=include_sub,
             search_ids=search_ids,
+            extensions=self._active_extension_filter,
         )
         self.statusBar().showMessage(f"{self.table_model.rowCount()} file(s) shown")
 
         if self._current_entry_id:
             self._load_inspector_for_entry(self._current_entry_id)
 
-    def _selected_entry_ids(self) -> list[str]:
+    def set_extension_filter(self, extensions: Optional[set[str]]) -> None:
+        cleaned = {e for e in (extensions or set()) if e}
+        self._active_extension_filter = cleaned if cleaned else None
+        if self._active_extension_filter:
+            sorted_exts = sorted(self._active_extension_filter)
+            preview = ", ".join(sorted_exts[:3])
+            if len(sorted_exts) > 3:
+                preview += f" +{len(sorted_exts) - 3}"
+            self.ext_filter_btn.setText(f"Ext: {preview} ×")
+            self.ext_filter_btn.setVisible(True)
+        else:
+            self.ext_filter_btn.setVisible(False)
+        self._on_filters_changed()
+
+    def clear_extension_filter(self) -> None:
+        self.set_extension_filter(None)
+
+    def _selected_entries(self) -> list[EntryRecord]:
         rows = sorted({idx.row() for idx in self.table_view.selectionModel().selectedRows()})
-        ids: list[str] = []
+        entries: list[EntryRecord] = []
         for r in rows:
             e = self.table_model.entry_at(r)
             if e is not None:
-                ids.append(e.entry_id)
-        return ids
+                entries.append(e)
+        return entries
+
+    def _selected_entry_ids(self) -> list[str]:
+        return [e.entry_id for e in self._selected_entries()]
+
+    def _resolve_entry_path(self, entry: EntryRecord) -> Optional[Path]:
+        res = self.resolved_sources.get(entry.source_id)
+        if res is None or not res.is_healthy or res.resolved_path is None:
+            return None
+        return res.resolved_path / Path(*entry.rel_path_display.split("/"))
+
+    def _is_scan_running(self) -> bool:
+        return self._scan_worker is not None and self._scan_worker.isRunning()
 
     def _on_table_selection_changed(self, *_args) -> None:
         ids = self._selected_entry_ids()
@@ -727,7 +783,35 @@ class MainWindow(QMainWindow):
             self._load_inspector_for_entry(ids[0])
         else:
             self._current_entry_id = None
-            self.save_note_btn.setEnabled(False)
+            self._clear_inspector()
+
+    def _clear_inspector(self) -> None:
+        self.insp_title.setText("No file selected")
+        self.insp_provenance.setText("")
+        self.insp_desc.clear()
+        self.note_edit.clear()
+        self.save_note_btn.setEnabled(False)
+        self.insp_meta.clear()
+        self.hist_hdr_lbl.setText("<b>Observed History</b>")
+        self.insp_history.clear()
+        self.rel_hdr_lbl.setText("<b>Related Content</b>")
+        self.insp_related.clear()
+
+    def _open_local_path(self, target: Path) -> bool:
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))))
+
+    def _reveal_in_explorer(self, paths: list[Path], *, select_single: bool) -> None:
+        if not paths:
+            return
+        if select_single and len(paths) == 1:
+            target = paths[0]
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer.exe", "/select,", os.path.normpath(str(target))])
+            else:
+                self._open_local_path(target.parent)
+            return
+        for folder in paths:
+            self._open_local_path(folder)
 
     def _on_table_double_clicked(self, index) -> None:
         if not index.isValid() or self.catalog_dir is None or self.cfg is None:
@@ -735,15 +819,816 @@ class MainWindow(QMainWindow):
         entry = self.table_model.entry_at(index.row())
         if entry is None or entry.status != "present":
             return
-        res = self.resolved_sources.get(entry.source_id)
-        if res is None or not res.is_healthy or res.resolved_path is None:
+        target = self._resolve_entry_path(entry)
+        if target is None:
             QMessageBox.information(
                 self, "Source Unresolved", "Reconnect this source before opening live files."
             )
             return
-        target = res.resolved_path / Path(*entry.rel_path_display.split("/"))
         if target.is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+            self._open_local_path(target)
+
+    # --- File Table Context Menu (Single & Multi-Select) ---
+
+    def _on_table_context_menu(self, pos) -> None:
+        if self.catalog_dir is None or self.cfg is None:
+            return
+        idx = self.table_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        sel_model = self.table_view.selectionModel()
+        selected_rows = {i.row() for i in sel_model.selectedRows()}
+        if idx.row() not in selected_rows:
+            self.table_view.selectRow(idx.row())
+        entries = self._selected_entries()
+        if not entries:
+            return
+        menu = self.build_table_context_menu(entries)
+        menu.exec(self.table_view.viewport().mapToGlobal(pos))
+
+    def build_table_context_menu(self, entries: list[EntryRecord]) -> QMenu:
+        """Build a context menu for 1 or more selected catalog entries (strictly read-only sources)."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        n = len(entries)
+        is_multi = n > 1
+        scan_busy = self._is_scan_running()
+
+        present_entries = [e for e in entries if e.status == "present"]
+        non_present_entries = [e for e in entries if e.status != "present"]
+        missing_entries = [e for e in entries if e.status == "missing"]
+        resolved_map: dict[str, Optional[Path]] = {
+            e.entry_id: self._resolve_entry_path(e) for e in entries
+        }
+        openable_entries = [e for e in present_entries if resolved_map[e.entry_id] is not None]
+        resolved_all_paths = [
+            resolved_map[e.entry_id] for e in entries if resolved_map[e.entry_id] is not None
+        ]
+        ai_error_entries = [e for e in entries if e.ai_last_error]
+        resettable_ai_entries = [
+            e for e in entries if e.description_source != "metadata" or e.ai_last_error
+        ]
+        hashed_entries = [e for e in entries if e.sha256]
+
+        # Header summary for multi-select
+        if is_multi:
+            known_sizes = [e.size_bytes for e in entries if e.size_bytes is not None]
+            parts = [f"{n} files selected"]
+            if known_sizes:
+                parts.append(f"{format_size(sum(known_sizes))} total")
+            distinct_statuses = {e.status for e in entries}
+            if len(distinct_statuses) > 1:
+                status_bits = []
+                for st in ("present", "missing", "excluded", "source_removed"):
+                    cnt = sum(1 for e in entries if e.status == st)
+                    if cnt:
+                        status_bits.append(f"{cnt} {st.replace('_', ' ')}")
+                parts.append(", ".join(status_bits))
+            header_act = QAction(" • ".join(parts), menu)
+            header_act.setEnabled(False)
+            hdr_font = QFont(header_act.font())
+            hdr_font.setBold(True)
+            header_act.setFont(hdr_font)
+            menu.addAction(header_act)
+            menu.addSeparator()
+
+        # --- 1. Scan & AI ---
+        upd_label = f"Update Selected ({n} files)" if is_multi else "Update Entry"
+        act_upd = menu.addAction(upd_label)
+        act_upd.setEnabled(not scan_busy)
+        if scan_busy:
+            act_upd.setToolTip("Wait for or cancel the running scan job first")
+        act_upd.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in entries]: self.start_update_selected(
+                deep=False, no_ai=False, entry_ids=ids
+            )
+        )
+
+        ver_label = f"Verify Hashes for Selected ({n} files)" if is_multi else "Verify Hash"
+        act_ver = menu.addAction(ver_label)
+        act_ver.setEnabled(not scan_busy)
+        if scan_busy:
+            act_ver.setToolTip("Wait for or cancel the running scan job first")
+        act_ver.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in entries]: self.start_update_selected(
+                deep=True, no_ai=True, entry_ids=ids
+            )
+        )
+
+        if is_multi:
+            if len(present_entries) == n:
+                regen_label = f"Regenerate AI Descriptions ({n} files)…"
+            elif present_entries:
+                regen_label = f"Regenerate AI Descriptions ({len(present_entries)} present)…"
+            else:
+                regen_label = "Regenerate AI Descriptions…"
+        else:
+            regen_label = "Regenerate AI Description"
+        act_regen = menu.addAction(regen_label)
+        act_regen.setEnabled(bool(present_entries) and not scan_busy)
+        if scan_busy:
+            act_regen.setToolTip("Wait for or cancel the running scan job first")
+        elif not present_entries:
+            act_regen.setToolTip("Only available for present files")
+        act_regen.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in present_entries]: self.start_regenerate_selected(
+                entry_ids=ids
+            )
+        )
+
+        clr_err_label = (
+            f"Clear AI Errors ({len(ai_error_entries)})"
+            if is_multi and ai_error_entries
+            else ("Clear AI Errors" if is_multi else "Clear AI Error")
+        )
+        act_clr_err = menu.addAction(clr_err_label)
+        act_clr_err.setEnabled(bool(ai_error_entries))
+        if not ai_error_entries:
+            act_clr_err.setToolTip("No AI errors on selected entry/entries")
+        act_clr_err.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in ai_error_entries]: self.clear_selected_ai_errors(ids)
+        )
+
+        reset_label = (
+            f"Reset to Metadata Only ({len(resettable_ai_entries)})…"
+            if is_multi and resettable_ai_entries
+            else "Reset to Metadata Only…"
+        )
+        act_reset_ai = menu.addAction(reset_label)
+        act_reset_ai.setEnabled(bool(resettable_ai_entries))
+        if not resettable_ai_entries:
+            act_reset_ai.setToolTip("Selected entry/entries are already metadata-only")
+        act_reset_ai.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in resettable_ai_entries]: self.reset_selected_to_metadata(ids)
+        )
+
+        menu.addSeparator()
+
+        # --- 2. Catalog Notes & Curation ---
+        note_label = f"Edit Notes for Selected ({n} files)…" if is_multi else "Edit Catalog Note…"
+        act_notes = menu.addAction(note_label)
+        act_notes.triggered.connect(
+            lambda _checked=False, es=list(entries): self.edit_notes_for_entries(es)
+        )
+
+        menu.addSeparator()
+
+        # --- 3. Open & Reveal (Read-Only Shell Actions) ---
+        if not is_multi:
+            open_label = "Open File"
+        elif len(openable_entries) == n:
+            open_label = f"Open Selected Files ({n})"
+        elif openable_entries:
+            open_label = f"Open {len(openable_entries)} Present File(s)"
+        else:
+            open_label = "Open Selected Files"
+        act_open = menu.addAction(open_label)
+        act_open.setEnabled(bool(openable_entries))
+        if not openable_entries:
+            act_open.setToolTip(
+                "Source unresolved — reconnect first"
+                if present_entries
+                else "No present files selected"
+            )
+        act_open.triggered.connect(
+            lambda _checked=False, es=list(openable_entries): self.open_selected_files(es)
+        )
+
+        unique_folders: list[Path] = []
+        seen_folder_keys: set[str] = set()
+        for e in openable_entries:
+            p = resolved_map[e.entry_id]
+            if p is not None:
+                folder = p.parent
+                key = os.path.normcase(str(folder))
+                if key not in seen_folder_keys:
+                    seen_folder_keys.add(key)
+                    unique_folders.append(folder)
+
+        if not is_multi and len(openable_entries) == 1:
+            act_reveal = menu.addAction("Show in File Explorer")
+            target_p = resolved_map[openable_entries[0].entry_id]
+            act_reveal.triggered.connect(
+                lambda _checked=False, p=target_p: self._reveal_in_explorer([p], select_single=True)
+            )
+        elif len(unique_folders) == 1:
+            act_reveal = menu.addAction("Show in File Explorer")
+            act_reveal.triggered.connect(
+                lambda _checked=False, fs=list(unique_folders): self._reveal_in_explorer(
+                    fs, select_single=False
+                )
+            )
+        elif 2 <= len(unique_folders) <= self.MAX_EXPLORER_FOLDERS:
+            act_reveal = menu.addAction(f"Open {len(unique_folders)} Containing Folders in Explorer")
+            act_reveal.triggered.connect(
+                lambda _checked=False, fs=list(unique_folders): self._reveal_in_explorer(
+                    fs, select_single=False
+                )
+            )
+        elif len(unique_folders) > self.MAX_EXPLORER_FOLDERS:
+            act_reveal = menu.addAction("Open Containing Folders in Explorer")
+            act_reveal.setEnabled(False)
+            act_reveal.setToolTip(
+                f"Selection spans {len(unique_folders)} folders "
+                f"(max {self.MAX_EXPLORER_FOLDERS} can be opened at once)"
+            )
+        else:
+            act_reveal = menu.addAction("Show in File Explorer")
+            act_reveal.setEnabled(False)
+            act_reveal.setToolTip(
+                "Source unresolved — reconnect first"
+                if present_entries
+                else "No present files selected"
+            )
+
+        menu.addSeparator()
+
+        # --- 4. Copy & Export ---
+        copy_menu = menu.addMenu("Copy")
+        copy_menu.setToolTipsVisible(True)
+
+        act_cp_full = copy_menu.addAction("Full Paths" if is_multi else "Full Path")
+        act_cp_full.setEnabled(bool(resolved_all_paths))
+        if not resolved_all_paths:
+            act_cp_full.setToolTip("Source unresolved — reconnect first")
+        act_cp_full.triggered.connect(
+            lambda _checked=False, ps=list(resolved_all_paths): self._copy_to_clipboard(
+                "\n".join(str(p) for p in ps),
+                f"Copied {len(ps)} full path(s) to clipboard",
+            )
+        )
+
+        act_cp_rel = copy_menu.addAction("Relative Paths" if is_multi else "Relative Path")
+        act_cp_rel.triggered.connect(
+            lambda _checked=False, es=list(entries): self._copy_to_clipboard(
+                "\n".join(e.rel_path_display for e in es),
+                f"Copied {len(es)} relative path(s) to clipboard",
+            )
+        )
+
+        act_cp_names = copy_menu.addAction("File Names" if is_multi else "File Name")
+        act_cp_names.triggered.connect(
+            lambda _checked=False, es=list(entries): self._copy_to_clipboard(
+                "\n".join(e.rel_path_display.rsplit("/", 1)[-1] for e in es),
+                f"Copied {len(es)} file name(s) to clipboard",
+            )
+        )
+
+        act_cp_sha = copy_menu.addAction("SHA-256 Checksums" if is_multi else "SHA-256 Hash")
+        act_cp_sha.setEnabled(bool(hashed_entries))
+        if not hashed_entries:
+            act_cp_sha.setToolTip("No SHA-256 hash recorded for selected entry/entries")
+        if is_multi:
+            sha_text = "\n".join(f"{e.sha256}  {e.rel_path_display}" for e in hashed_entries)
+        else:
+            sha_text = hashed_entries[0].sha256 or "" if hashed_entries else ""
+        act_cp_sha.triggered.connect(
+            lambda _checked=False, txt=sha_text, cnt=len(hashed_entries): self._copy_to_clipboard(
+                txt, f"Copied {cnt} SHA-256 hash(es) to clipboard"
+            )
+        )
+
+        copy_menu.addSeparator()
+
+        source_labels = {s.source_id: s.label for s in self.cfg.sources} if self.cfg else {}
+        act_cp_md = copy_menu.addAction("Markdown Summary")
+        act_cp_md.triggered.connect(
+            lambda _checked=False, es=list(entries), sl=dict(source_labels): self._copy_to_clipboard(
+                format_entries_markdown(es, sl),
+                f"Copied Markdown summary for {len(es)} file(s)",
+            )
+        )
+
+        act_cp_tsv = copy_menu.addAction("TSV Summary")
+        act_cp_tsv.triggered.connect(
+            lambda _checked=False, es=list(entries), sl=dict(source_labels): self._copy_to_clipboard(
+                format_entries_tsv(es, sl),
+                f"Copied TSV summary for {len(es)} file(s)",
+            )
+        )
+
+        exp_label = f"Export Selected ({n} files)…" if is_multi else "Export Entry…"
+        act_export_sel = menu.addAction(exp_label)
+        act_export_sel.triggered.connect(
+            lambda _checked=False, es=list(entries): self.export_selected_entries(es)
+        )
+
+        menu.addSeparator()
+
+        # --- 5. Exclusion Rules & Catalog Maintenance (Catalog-Only) ---
+        excl_menu = menu.addMenu("Exclude from Catalog")
+        excl_menu.setToolTipsVisible(True)
+
+        act_excl_paths = excl_menu.addAction(
+            f"Add Selected Paths to Excluded Globs ({n})…"
+            if is_multi
+            else "Add Path to Excluded Globs…"
+        )
+        act_excl_paths.triggered.connect(
+            lambda _checked=False, es=list(entries): self.exclude_selected_paths(es)
+        )
+
+        real_exts = sorted({e.extension for e in entries if e.extension and e.extension != "<none>"})
+        if 1 <= len(real_exts) <= self.MAX_EXCLUDE_EXTENSIONS:
+            ext_str = ", ".join(real_exts)
+            act_excl_ext = excl_menu.addAction(
+                f"Exclude Extension{'s' if len(real_exts) > 1 else ''} ({ext_str})…"
+            )
+            act_excl_ext.triggered.connect(
+                lambda _checked=False, exts=list(real_exts): self.exclude_selected_extensions(exts)
+            )
+        elif not real_exts:
+            act_excl_ext = excl_menu.addAction("Exclude Selected Extensions…")
+            act_excl_ext.setEnabled(False)
+            act_excl_ext.setToolTip("Selected file(s) have no file extension")
+        else:
+            act_excl_ext = excl_menu.addAction("Exclude Selected Extensions…")
+            act_excl_ext.setEnabled(False)
+            act_excl_ext.setToolTip(
+                f"Too many distinct extensions selected ({len(real_exts)}; max {self.MAX_EXCLUDE_EXTENSIONS})"
+            )
+
+        rel_folders = sorted({_entry_dir(e.rel_path_display) for e in entries if _entry_dir(e.rel_path_display)})
+        if rel_folders:
+            safe_folder = rel_folders[0].replace("&", "&&")
+            fld_label = (
+                f"Exclude Containing Folder ({safe_folder})…"
+                if len(rel_folders) == 1
+                else f"Exclude {len(rel_folders)} Containing Folders…"
+            )
+            act_excl_fld = excl_menu.addAction(fld_label)
+            act_excl_fld.triggered.connect(
+                lambda _checked=False, flds=list(rel_folders): self.exclude_containing_folders(flds)
+            )
+        else:
+            act_excl_fld = excl_menu.addAction("Exclude Containing Folder(s)…")
+            act_excl_fld.setEnabled(False)
+            act_excl_fld.setToolTip("Selected file(s) are directly inside the source root folder")
+
+        hist_move_label = (
+            f"Check for Historical Moves ({len(missing_entries)} missing)…"
+            if is_multi and missing_entries
+            else "Check for Historical Moves…"
+        )
+        act_hist_moves = menu.addAction(hist_move_label)
+        act_hist_moves.setEnabled(bool(missing_entries))
+        if not missing_entries:
+            act_hist_moves.setToolTip(
+                "Select one or more missing entries to search for historical moves"
+            )
+        act_hist_moves.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in missing_entries]: self.check_historical_moves_for_entries(
+                ids
+            )
+        )
+
+        if not non_present_entries:
+            rm_label = "Remove from Catalog Database…"
+        elif len(non_present_entries) == n and not is_multi:
+            rm_label = "Remove from Catalog Database…"
+        elif len(non_present_entries) == n:
+            rm_label = f"Remove {n} Entries from Catalog Database…"
+        else:
+            rm_label = f"Remove {len(non_present_entries)} Non-Present Entries from Catalog Database…"
+        act_remove = menu.addAction(rm_label)
+        act_remove.setEnabled(bool(non_present_entries))
+        if not non_present_entries:
+            act_remove.setToolTip(
+                "Only available for missing, excluded, or source-removed entries "
+                "(source files are never deleted)"
+            )
+        act_remove.triggered.connect(
+            lambda _checked=False, ids=[e.entry_id for e in non_present_entries]: self.remove_entries_from_catalog(
+                ids
+            )
+        )
+
+        menu.addSeparator()
+
+        # --- 6. Selection & View Helpers ---
+        selected_hashes = {e.sha256 for e in hashed_entries if e.sha256}
+        matching_dup_rows: list[int] = []
+        if selected_hashes:
+            for row in range(self.table_model.rowCount()):
+                row_entry = self.table_model.entry_at(row)
+                if row_entry is not None and row_entry.sha256 in selected_hashes:
+                    matching_dup_rows.append(row)
+
+        if len(matching_dup_rows) > 1:
+            act_sel_dups = menu.addAction(
+                f"Select Identical Content ({len(matching_dup_rows)} visible)"
+            )
+            act_sel_dups.triggered.connect(
+                lambda _checked=False, hs=set(selected_hashes): self.select_identical_content(hs)
+            )
+        else:
+            act_sel_dups = menu.addAction("Select Identical Content (No Duplicates Visible)")
+            act_sel_dups.setEnabled(False)
+            act_sel_dups.setToolTip(
+                "No other visible rows share a SHA-256 hash with the selection"
+                if selected_hashes
+                else "Selected entry/entries have no SHA-256 hash"
+            )
+
+        selected_exts = sorted({e.extension for e in entries if e.extension})
+        ext_preview = ", ".join(selected_exts[:3])
+        if len(selected_exts) > 3:
+            ext_preview += f" +{len(selected_exts) - 3}"
+        act_filt_ext = menu.addAction(f"Filter to Selected Extension(s) ({ext_preview})")
+        act_filt_ext.setEnabled(bool(selected_exts))
+        act_filt_ext.triggered.connect(
+            lambda _checked=False, exts=set(selected_exts): self.set_extension_filter(exts)
+        )
+
+        if self._active_extension_filter:
+            act_clr_ext = menu.addAction("Clear Extension Filter")
+            act_clr_ext.triggered.connect(lambda _checked=False: self.clear_extension_filter())
+
+        unique_scopes = {(e.source_id, _entry_dir(e.rel_path_display)) for e in entries}
+        act_filt_folder = menu.addAction("Filter to Containing Folder")
+        if len(unique_scopes) == 1:
+            scope_src_id, scope_folder = next(iter(unique_scopes))
+            act_filt_folder.triggered.connect(
+                lambda _checked=False, sid=scope_src_id, fld=scope_folder: self.filter_to_folder(
+                    sid, fld
+                )
+            )
+        else:
+            act_filt_folder.setEnabled(False)
+            act_filt_folder.setToolTip("Selected files are in different folders")
+
+        return menu
+
+    def _copy_to_clipboard(self, text: str, status_msg: str) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self.statusBar().showMessage(status_msg, 3500)
+
+    def open_selected_files(self, entries: Sequence[EntryRecord]) -> int:
+        openable: list[Path] = []
+        missing_on_disk = 0
+        for e in entries:
+            if e.status != "present":
+                continue
+            p = self._resolve_entry_path(e)
+            if p is None:
+                continue
+            if p.is_file():
+                openable.append(p)
+            else:
+                missing_on_disk += 1
+
+        if not openable:
+            if missing_on_disk:
+                QMessageBox.information(
+                    self,
+                    "Files Not Found",
+                    "None of the selected files exist on disk at their cataloged locations.",
+                )
+            return 0
+
+        if len(openable) > self.OPEN_FILES_CONFIRM_THRESHOLD:
+            reply = QMessageBox.question(
+                self,
+                "Open Multiple Files",
+                f"Open {len(openable)} files in their default applications?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return 0
+
+        opened = 0
+        for p in openable:
+            if self._open_local_path(p):
+                opened += 1
+        msg = f"Opened {opened} file(s)"
+        if missing_on_disk:
+            msg += f" ({missing_on_disk} missing on disk)"
+        self.statusBar().showMessage(msg, 3500)
+        return opened
+
+    def edit_notes_for_entries(self, entries: Sequence[EntryRecord]) -> int:
+        if self.catalog_dir is None or not entries:
+            return 0
+        existing_count = sum(1 for e in entries if (e.note or "").strip())
+        initial_note = entries[0].note if len(entries) == 1 else ""
+        dlg = BatchNotesDialog(
+            target_count=len(entries),
+            existing_note_count=existing_count,
+            initial_note=initial_note,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        mode, text = dlg.result_values()
+        return self.apply_batch_note_edit([e.entry_id for e in entries], mode=mode, text=text)
+
+    def apply_batch_note_edit(
+        self, entry_ids: Sequence[str], *, mode: str, text: str = ""
+    ) -> int:
+        if self.catalog_dir is None or not entry_ids:
+            return 0
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                updated = repo.bulk_update_notes(entry_ids, mode, text)
+        finally:
+            conn.close()
+        if updated:
+            self.reload_from_db()
+            self._html_debounce.start()
+        self.statusBar().showMessage(f"Updated notes on {updated} file(s)", 3500)
+        return updated
+
+    def clear_selected_ai_errors(self, entry_ids: Sequence[str]) -> int:
+        if self.catalog_dir is None or not entry_ids:
+            return 0
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                cleared = repo.clear_ai_errors(entry_ids)
+        finally:
+            conn.close()
+        if cleared:
+            self.reload_from_db()
+        self.statusBar().showMessage(f"Cleared AI error on {cleared} file(s)", 3500)
+        return cleared
+
+    def reset_selected_to_metadata(
+        self, entry_ids: Sequence[str], *, confirm: bool = True
+    ) -> int:
+        if self.catalog_dir is None or not entry_ids:
+            return 0
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                "Reset to Metadata Only",
+                f"Reset {len(entry_ids)} selected entry/entries back to metadata-only descriptions "
+                "and clear AI provenance/errors?\n\n"
+                "Prior AI descriptions remain recorded in Observed History. Source files are never modified.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return 0
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                count = repo.reset_to_metadata(entry_ids, format_metadata_placeholder)
+        finally:
+            conn.close()
+        if count:
+            self.reload_from_db()
+            self._html_debounce.start()
+        self.statusBar().showMessage(f"Reset {count} file(s) to metadata-only", 3500)
+        return count
+
+    def export_selected_entries(self, entries: Sequence[EntryRecord]) -> Optional[Path]:
+        if self.catalog_dir is None or self.cfg is None or not entries:
+            return None
+        default_dir = str(self.catalog_dir)
+        out_str, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            f"Export {len(entries)} Selected File(s)",
+            str(Path(default_dir) / "selected_catalog.csv"),
+            "CSV Files (*.csv);;JSON Files (*.json);;Offline HTML Report (*.html)",
+        )
+        if not out_str:
+            return None
+        return self.write_selected_export(entries, Path(out_str), selected_filter=selected_filter)
+
+    def write_selected_export(
+        self,
+        entries: Sequence[EntryRecord],
+        out_path: Path,
+        *,
+        selected_filter: str = "",
+    ) -> Optional[Path]:
+        if self.catalog_dir is None or self.cfg is None or not entries:
+            return None
+        ext = out_path.suffix.lower()
+        if not ext:
+            if "JSON" in selected_filter:
+                out_path = out_path.with_suffix(".json")
+                ext = ".json"
+            elif "HTML" in selected_filter:
+                out_path = out_path.with_suffix(".html")
+                ext = ".html"
+            else:
+                out_path = out_path.with_suffix(".csv")
+                ext = ".csv"
+
+        source_labels = {s.source_id: s.label for s in self.cfg.sources}
+        resolved_paths = {e.entry_id: self._resolve_entry_path(e) for e in entries}
+        try:
+            if ext == ".json":
+                written = export_entries_json(
+                    out_path, entries, source_labels, resolved_paths, catalog_title=self.cfg.title
+                )
+            elif ext in (".html", ".htm"):
+                written = export_entries_html(
+                    self.catalog_dir,
+                    out_path,
+                    [e.entry_id for e in entries],
+                    catalog_title=self.cfg.title,
+                )
+            else:
+                written = export_entries_csv(out_path, entries, source_labels, resolved_paths)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+            return None
+
+        self.statusBar().showMessage(f"Exported {len(entries)} file(s) to {written}", 4000)
+        return written
+
+    def _add_exclusion_globs(
+        self, new_globs: Sequence[str], *, title: str, prompt_body: str, confirm: bool = True
+    ) -> int:
+        if self.catalog_dir is None or self.cfg is None or not new_globs:
+            return 0
+        existing_cf = {g.strip().replace("\\", "/").casefold() for g in self.cfg.excluded_globs}
+        to_add: list[str] = []
+        for g in new_globs:
+            norm = g.strip().replace("\\", "/")
+            if norm and norm.casefold() not in existing_cf:
+                existing_cf.add(norm.casefold())
+                to_add.append(norm)
+
+        if not to_add:
+            self.statusBar().showMessage("Selected exclusion pattern(s) are already configured.", 3000)
+            return 0
+
+        if confirm:
+            preview = "\n".join(f"• {g}" for g in to_add[:10])
+            if len(to_add) > 10:
+                preview += f"\n… and {len(to_add) - 10} more"
+            reply = QMessageBox.question(
+                self,
+                title,
+                f"{prompt_body}\n\nPatterns to add to Excluded Globs:\n{preview}\n\n"
+                "Matching catalog entries will be marked as excluded. Source files on disk are never modified.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return 0
+
+        self.cfg.excluded_globs.extend(to_add)
+        save_config(self.catalog_dir, self.cfg)
+        rules = ScanRules.from_config(self.cfg)
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                marked = repo.mark_entries_excluded_by_rules(rules)
+        finally:
+            conn.close()
+
+        self.reload_from_db()
+        self._html_debounce.start()
+        self.statusBar().showMessage(
+            f"Added {len(to_add)} exclusion pattern(s); marked {marked} entry/entries excluded.",
+            4000,
+        )
+        return marked
+
+    def exclude_selected_paths(self, entries: Sequence[EntryRecord], *, confirm: bool = True) -> int:
+        patterns = [escape_glob_literal(e.rel_path_display) for e in entries]
+        return self._add_exclusion_globs(
+            patterns,
+            title="Exclude Selected Paths",
+            prompt_body=f"Add {len(patterns)} selected path(s) to the catalog's exclusion rules?",
+            confirm=confirm,
+        )
+
+    def exclude_selected_extensions(
+        self, extensions: Sequence[str], *, confirm: bool = True
+    ) -> int:
+        patterns = [f"*{ext}" for ext in extensions if ext and ext != "<none>"]
+        return self._add_exclusion_globs(
+            patterns,
+            title="Exclude Selected Extensions",
+            prompt_body=f"Exclude all files matching extension(s): {', '.join(extensions)}?",
+            confirm=confirm,
+        )
+
+    def exclude_containing_folders(
+        self, rel_folders: Sequence[str], *, confirm: bool = True
+    ) -> int:
+        patterns = [escape_glob_literal(f) for f in rel_folders if f]
+        return self._add_exclusion_globs(
+            patterns,
+            title="Exclude Containing Folder(s)",
+            prompt_body=f"Exclude {len(patterns)} containing folder(s) from the catalog?",
+            confirm=confirm,
+        )
+
+    def check_historical_moves_for_entries(self, missing_entry_ids: Sequence[str]) -> None:
+        if self.catalog_dir is None or self.cfg is None or not missing_entry_ids:
+            return
+        dlg = MovesDialog(
+            self.catalog_dir,
+            self.cfg,
+            auto_search_orig_ids=list(missing_entry_ids),
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.changed:
+            self.reload_from_db()
+            self._html_debounce.start()
+
+    def remove_entries_from_catalog(
+        self, entry_ids: Sequence[str], *, confirm: bool = True
+    ) -> int:
+        if self.catalog_dir is None or not entry_ids:
+            return 0
+        if confirm:
+            reply = QMessageBox.warning(
+                self,
+                "Remove from Catalog Database",
+                f"Permanently remove {len(entry_ids)} non-present entry/entries and their revision "
+                "history from the catalog database?\n\n"
+                "Source files on disk are NEVER modified or deleted.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return 0
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            with immediate_transaction(conn):
+                deleted = repo.purge_non_present_entries(entry_ids)
+        finally:
+            conn.close()
+        if deleted:
+            if self._current_entry_id in set(entry_ids):
+                self._current_entry_id = None
+                self._clear_inspector()
+            self.reload_from_db()
+            self._html_debounce.start()
+        self.statusBar().showMessage(
+            f"Removed {deleted} entry/entries from catalog database.", 3500
+        )
+        return deleted
+
+    def select_identical_content(self, sha256_hashes: set[str]) -> int:
+        if not sha256_hashes:
+            return 0
+        matching_rows: list[int] = []
+        for row in range(self.table_model.rowCount()):
+            e = self.table_model.entry_at(row)
+            if e is not None and e.sha256 in sha256_hashes:
+                matching_rows.append(row)
+        if not matching_rows:
+            return 0
+        sel_model = self.table_view.selectionModel()
+        selection = QItemSelection()
+        last_col = max(0, self.table_model.columnCount() - 1)
+        for row in matching_rows:
+            top_left = self.table_model.index(row, 0)
+            bottom_right = self.table_model.index(row, last_col)
+            selection.select(top_left, bottom_right)
+        sel_model.select(
+            selection,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self.table_view.scrollTo(self.table_model.index(matching_rows[0], 0))
+        self.statusBar().showMessage(
+            f"Selected {len(matching_rows)} file(s) sharing identical content.", 3500
+        )
+        return len(matching_rows)
+
+    def filter_to_folder(self, source_id: str, rel_folder: str) -> bool:
+        target_data = (source_id, rel_folder)
+
+        def _find_item(item: QTreeWidgetItem) -> Optional[QTreeWidgetItem]:
+            if item.data(0, Qt.ItemDataRole.UserRole) == target_data:
+                return item
+            for i in range(item.childCount()):
+                found = _find_item(item.child(i))
+                if found is not None:
+                    return found
+            return None
+
+        for i in range(self.folder_tree.topLevelItemCount()):
+            found = _find_item(self.folder_tree.topLevelItem(i))
+            if found is not None:
+                parent = found.parent()
+                while parent is not None:
+                    parent.setExpanded(True)
+                    parent = parent.parent()
+                self.folder_tree.setCurrentItem(found)
+                self.folder_tree.scrollToItem(found)
+                return True
+        return False
 
     # --- Inspector & Non-Blocking Note Editing ---
 
@@ -756,6 +1641,8 @@ class MainWindow(QMainWindow):
             repo = CatalogRepository(conn)
             entry = repo.get_entry(entry_id)
             if entry is None:
+                self._current_entry_id = None
+                self._clear_inspector()
                 return
             revs = repo.get_revisions(entry_id)
             related = (
@@ -918,37 +1805,86 @@ class MainWindow(QMainWindow):
         )
         self._launch_worker(worker, "Running deep scan…" if deep else "Scanning catalog…")
 
-    def start_update_selected(self) -> None:
+    def start_update_selected(
+        self,
+        *,
+        deep: bool = False,
+        no_ai: bool = False,
+        entry_ids: Optional[Sequence[str]] = None,
+    ) -> None:
         if self.catalog_dir is None:
             return
-        ids = self._selected_entry_ids()
+        ids = list(entry_ids) if entry_ids is not None else self._selected_entry_ids()
         if not ids:
             QMessageBox.information(self, "No Selection", "Select one or more rows first.")
             return
         worker = ScanWorker(
             self.catalog_dir,
             mode="update_selected",
+            deep=deep,
+            no_ai=no_ai,
             entry_ids=ids,
             session_api_key=self._active_session_key(),
             parent=self,
         )
-        self._launch_worker(worker, f"Updating {len(ids)} selected file(s)…")
+        label = (
+            f"Verifying hashes for {len(ids)} selected file(s)…"
+            if deep and no_ai
+            else f"Updating {len(ids)} selected file(s)…"
+        )
+        self._launch_worker(worker, label)
 
-    def start_regenerate_selected(self) -> None:
-        if self.catalog_dir is None:
+    def start_regenerate_selected(
+        self,
+        *,
+        entry_ids: Optional[Sequence[str]] = None,
+    ) -> None:
+        if self.catalog_dir is None or self.cfg is None:
             return
-        ids = self._selected_entry_ids()
-        if not ids:
+        raw_ids = list(entry_ids) if entry_ids is not None else self._selected_entry_ids()
+        if not raw_ids:
             QMessageBox.information(self, "No Selection", "Select one or more rows first.")
             return
+        conn = connect(self.catalog_dir)
+        try:
+            repo = CatalogRepository(conn)
+            present = [
+                e
+                for eid in raw_ids
+                if (e := repo.get_entry(eid)) is not None and e.status == "present"
+            ]
+        finally:
+            conn.close()
+        if not present:
+            QMessageBox.information(
+                self, "No Present Files", "None of the selected entries are currently present."
+            )
+            return
+        if len(present) > self.REGENERATE_PREFLIGHT_THRESHOLD:
+            est_chars = sum(min(e.size_bytes or 0, self.cfg.sample_chars) for e in present)
+            dlg = PreflightRegenerateDialog(
+                target_count=len(present),
+                estimated_sample_chars=est_chars,
+                provider=self.cfg.provider,
+                model=self.cfg.model,
+                window_title=f"Confirm Regenerate AI ({len(present)} Selected)",
+                intro_text=(
+                    f"Regenerating AI descriptions for {len(present)} selected present files "
+                    "forces fresh AI requests, bypassing the per-scan AI budget and description reuse cache."
+                ),
+                confirm_text=f"Regenerate {len(present)} Selected",
+                parent=self,
+            )
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
         worker = ScanWorker(
             self.catalog_dir,
             mode="regenerate_ai",
-            entry_ids=ids,
+            entry_ids=[e.entry_id for e in present],
             session_api_key=self._active_session_key(),
             parent=self,
         )
-        self._launch_worker(worker, f"Regenerating AI descriptions for {len(ids)} file(s)…")
+        self._launch_worker(worker, f"Regenerating AI descriptions for {len(present)} file(s)…")
 
     def start_regenerate_all(self) -> None:
         if self.catalog_dir is None or self.cfg is None:

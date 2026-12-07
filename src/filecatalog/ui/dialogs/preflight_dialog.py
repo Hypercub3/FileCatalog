@@ -23,18 +23,20 @@ class PreflightRegenerateDialog(QDialog):
         estimated_sample_chars: int,
         provider: str,
         model: str,
+        window_title: str = "Confirm Regenerate All AI Descriptions",
+        intro_text: str = (
+            "Regenerating all AI descriptions forces fresh AI requests for every eligible "
+            "present file, bypassing the per-scan AI budget and description reuse cache."
+        ),
+        confirm_text: str = "Regenerate All",
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Confirm Regenerate All AI Descriptions")
+        self.setWindowTitle(window_title)
         self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
-        intro = QLabel(
-            "Regenerating all AI descriptions forces fresh AI requests for every eligible "
-            "present file, bypassing the per-scan AI budget and description reuse cache.",
-            self,
-        )
+        intro = QLabel(intro_text, self)
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
@@ -54,7 +56,7 @@ class PreflightRegenerateDialog(QDialog):
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Regenerate All")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(confirm_text)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

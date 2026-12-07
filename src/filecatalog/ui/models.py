@@ -55,6 +55,7 @@ class CatalogTableModel(QAbstractTableModel):
         self._filter_status: str = "present"
         self._include_subfolders: bool = True
         self._search_ids: Optional[set[str]] = None
+        self._filter_extensions: Optional[set[str]] = None
 
         self._sort_col: int = 0
         self._sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
@@ -75,12 +76,14 @@ class CatalogTableModel(QAbstractTableModel):
         status: str = "present",
         include_subfolders: bool = True,
         search_ids: Optional[set[str]] = None,
+        extensions: Optional[set[str]] = None,
     ) -> None:
         self._filter_source_id = source_id
         self._filter_folder = folder
         self._filter_status = status
         self._include_subfolders = include_subfolders
         self._search_ids = search_ids
+        self._filter_extensions = set(extensions) if extensions else None
         self._rebuild()
 
     def entry_at(self, row: int) -> Optional[EntryRecord]:
@@ -104,6 +107,8 @@ class CatalogTableModel(QAbstractTableModel):
             if self._filter_status != "all" and e.status != self._filter_status:
                 continue
             if self._search_ids is not None and e.entry_id not in self._search_ids:
+                continue
+            if self._filter_extensions is not None and e.extension not in self._filter_extensions:
                 continue
             if self._filter_source_id is not None:
                 if e.source_id != self._filter_source_id:

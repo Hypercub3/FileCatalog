@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 from filecatalog.config import CatalogConfig
 from filecatalog.db.connection import immediate_transaction
@@ -29,10 +29,18 @@ def find_historical_matches(
     conn: sqlite3.Connection,
     cfg: CatalogConfig,
     *,
+    orig_entry_ids: Optional[Collection[str]] = None,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> list[HistoricalMatch]:
-    """Compare present entries against revisions.sha256 of missing entries and queue pending reviews."""
+    """Compare present entries against revisions.sha256 of missing entries and queue pending reviews.
+
+    When orig_entry_ids is provided, only consider missing original entries in that set.
+    """
+    orig_filter: Optional[set[str]] = set(orig_entry_ids) if orig_entry_ids is not None else None
+    if orig_filter is not None and not orig_filter:
+        return []
+
     present_rows = conn.execute(
         """
         SELECT entry_id, source_id, rel_path_display, sha256, size_bytes
@@ -76,6 +84,8 @@ def find_historical_matches(
         seen_origs: set[str] = set()
         for rrow in rev_rows:
             orig_id = rrow["entry_id"]
+            if orig_filter is not None and orig_id not in orig_filter:
+                continue
             if orig_id in seen_origs:
                 continue
             if not cfg.match_across_sources and rrow["source_id"] != dest_src:

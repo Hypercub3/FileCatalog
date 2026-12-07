@@ -9,7 +9,7 @@ import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Collection, Optional
 from urllib.parse import quote
 
 from filecatalog.config import load_config, provider_display_name
@@ -64,16 +64,28 @@ def _compute_file_href(catalog_dir: Path, target_abs: Path) -> str:
         return target_abs.as_uri()
 
 
-def build_html_catalog(catalog_dir: str | Path) -> Path:
-    """Rebuild <catalog_dir>/catalog.html atomically from catalog.db and catalog.json."""
+def build_html_catalog(
+    catalog_dir: str | Path,
+    *,
+    entry_ids: Optional[Collection[str]] = None,
+    output_path: Optional[str | Path] = None,
+    title_override: Optional[str] = None,
+) -> Path:
+    """Rebuild <catalog_dir>/catalog.html (or a filtered report at output_path) atomically."""
     cat_abs = normalize_abs_path(catalog_dir)
     cfg = load_config(cat_abs)
     resolved_map = resolve_all_sources(cat_abs, cfg)
+    out_path = normalize_abs_path(output_path) if output_path is not None else (cat_abs / "catalog.html")
+    href_base_dir = out_path.parent
+    id_filter: Optional[set[str]] = set(entry_ids) if entry_ids is not None else None
+    page_title = (title_override or cfg.title).strip() or cfg.title
 
     conn = connect(cat_abs)
     try:
         repo = CatalogRepository(conn)
         entries = repo.list_entries()
+        if id_filter is not None:
+            entries = [e for e in entries if e.entry_id in id_filter]
 
         sources_payload: list[dict[str, Any]] = []
         source_roots: dict[str, Optional[Path]] = {}
@@ -124,7 +136,7 @@ def build_html_catalog(catalog_dir: str | Path) -> Path:
             if root_p is not None and e.status == "present":
                 full_p = root_p / Path(*e.rel_path_display.split("/"))
                 local_path = str(full_p)
-                href = _compute_file_href(cat_abs, full_p)
+                href = _compute_file_href(href_base_dir, full_p)
 
             # Deduplicated related content by sha256
             if e.sha256:
@@ -172,7 +184,7 @@ def build_html_catalog(catalog_dir: str | Path) -> Path:
 
     payload = {
         "schema_version": 1,
-        "title": cfg.title,
+        "title": page_title,
         "generated_utc": utc_now_iso(),
         "sources": sources_payload,
         "entries": entries_payload,
@@ -180,12 +192,12 @@ def build_html_catalog(catalog_dir: str | Path) -> Path:
     }
 
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
-    page_html = template.replace("__PAGE_TITLE__", html.escape(cfg.title, quote=True)).replace(
+    page_html = template.replace("__PAGE_TITLE__", html.escape(page_title, quote=True)).replace(
         "__CATALOG_JSON__", safe_embed_json(payload)
     )
 
-    out_path = cat_abs / "catalog.html"
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_html_", suffix=".html", dir=str(cat_abs))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_html_", suffix=".html", dir=str(out_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(page_html)
