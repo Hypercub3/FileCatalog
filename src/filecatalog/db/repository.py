@@ -5,11 +5,20 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from filecatalog.paths import norm_case_path
+from filecatalog.search import (
+    ParsedQuery,
+    RelevanceResult,
+    SearchDocument,
+    build_history_search_text,
+    evaluate_documents,
+    format_search_provenance,
+)
 
 
 def utc_now_iso() -> str:
@@ -160,11 +169,11 @@ class ScanSourceRecord:
 
 
 def _format_provenance(entry: EntryRecord) -> str:
-    if entry.description_source in ("ai", "reused"):
-        parts = [p for p in (entry.ai_provider, entry.ai_model) if p]
-        tag = " / ".join(parts) if parts else "AI"
-        return f"{tag} (reused)" if entry.description_source == "reused" else tag
-    return "metadata"
+    return format_search_provenance(
+        entry.description_source,
+        entry.ai_provider,
+        entry.ai_model,
+    )
 
 
 class CatalogRepository:
@@ -713,21 +722,7 @@ class CatalogRepository:
         if entry is None:
             return
         revs = self.get_revisions(entry_id)
-        history_parts: list[str] = []
-        seen_hist: set[str] = set()
-        for r in revs:
-            for piece in (
-                r.event_type,
-                r.observed_rel_path,
-                r.move_from_path,
-                r.move_to_path,
-                r.note,
-                r.description,
-                r.ai_changes_excerpt,
-            ):
-                if piece and piece not in seen_hist:
-                    seen_hist.add(piece)
-                    history_parts.append(piece)
+        history_text = build_history_search_text(revs)
 
         self.conn.execute(
             """
@@ -744,7 +739,7 @@ class CatalogRepository:
                 _format_provenance(entry),
                 entry.status,
                 entry.sha256 or "",
-                "\n".join(history_parts),
+                history_text,
             ),
         )
 
@@ -754,42 +749,79 @@ class CatalogRepository:
         for r in rows:
             self.sync_fts_entry(r["entry_id"])
 
-    def search_entry_ids(self, query: str) -> set[str]:
-        """Combine FTS5 search with literal case-insensitive substring matching."""
-        q = query.strip()
-        if not q:
-            rows = self.conn.execute("SELECT entry_id FROM entries").fetchall()
-            return {r["entry_id"] for r in rows}
-
-        matched: set[str] = set()
-
-        # 1. FTS5 query (tokenized safely with prefix matching)
-        tokens = [t for t in re.findall(r"[0-9A-Za-z_]+", q) if t]
-        if tokens:
-            fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
-            try:
-                rows = self.conn.execute(
-                    "SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?",
-                    (fts_expr,),
-                ).fetchall()
-                matched.update(r["entry_id"] for r in rows)
-            except sqlite3.OperationalError:
-                pass
-
-        # 2. Literal case-insensitive substring match over curated FTS fields
-        like_pat = f"%{q.lower()}%"
+    def list_history_search_map(self) -> dict[str, str]:
+        """Build parity-aligned history search strings for all entries in one query."""
         rows = self.conn.execute(
             """
-            SELECT entry_id FROM entries_fts
-            WHERE lower(rel_path_display) LIKE ?
-               OR lower(description) LIKE ?
-               OR lower(note) LIKE ?
-               OR lower(ai_provenance) LIKE ?
-               OR lower(status) LIKE ?
-               OR lower(sha256) LIKE ?
-               OR lower(history_text) LIKE ?
-            """,
-            (like_pat,) * 7,
+            SELECT entry_id, event_type, observed_rel_path,
+                   move_from_path, move_to_path, ai_changes_excerpt
+            FROM revisions
+            ORDER BY observed_utc DESC, rev_id DESC
+            """
         ).fetchall()
-        matched.update(r["entry_id"] for r in rows)
-        return matched
+        parts_by_entry: dict[str, list[str]] = defaultdict(list)
+        seen_by_entry: dict[str, set[str]] = defaultdict(set)
+        for r in rows:
+            eid = r["entry_id"]
+            seen = seen_by_entry[eid]
+            parts = parts_by_entry[eid]
+            for col in (
+                "event_type",
+                "observed_rel_path",
+                "move_from_path",
+                "move_to_path",
+                "ai_changes_excerpt",
+            ):
+                val = r[col]
+                if val and val not in seen:
+                    seen.add(val)
+                    parts.append(str(val))
+        return {eid: " ".join(parts) for eid, parts in parts_by_entry.items()}
+
+    def build_search_documents(
+        self,
+        *,
+        entries: Optional[Sequence[EntryRecord]] = None,
+        source_labels: Optional[Mapping[str, str]] = None,
+    ) -> list[SearchDocument]:
+        """Build SearchDocument instances aligned identically with HTML export."""
+        entry_list = list(entries) if entries is not None else self.list_entries()
+        history_map = self.list_history_search_map()
+        labels = source_labels or {}
+        docs: list[SearchDocument] = []
+        for e in entry_list:
+            docs.append(
+                SearchDocument.from_fields(
+                    entry_id=e.entry_id,
+                    rel_path_display=e.rel_path_display,
+                    extension=e.extension,
+                    description=e.description,
+                    note=e.note,
+                    provenance=_format_provenance(e),
+                    status=e.status,
+                    sha256=e.sha256,
+                    history_search=history_map.get(e.entry_id, ""),
+                    source_label=labels.get(e.source_id, ""),
+                )
+            )
+        return docs
+
+    def search_entries(
+        self,
+        query: str,
+        *,
+        source_labels: Optional[Mapping[str, str]] = None,
+    ) -> tuple[ParsedQuery, dict[str, RelevanceResult]]:
+        """Evaluate unified search query and return (ParsedQuery, {entry_id: RelevanceResult})."""
+        docs = self.build_search_documents(source_labels=source_labels)
+        return evaluate_documents(docs, query)
+
+    def search_entry_ids(
+        self,
+        query: str,
+        *,
+        source_labels: Optional[Mapping[str, str]] = None,
+    ) -> set[str]:
+        """Evaluate unified search query and return matching entry IDs."""
+        _parsed, results = self.search_entries(query, source_labels=source_labels)
+        return set(results.keys())

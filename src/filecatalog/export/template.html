@@ -95,7 +95,7 @@
     border-radius: 6px;
     padding: 6px 10px;
   }
-  input[type="search"] { width: 260px; max-width: 100%; }
+  input[type="search"] { width: 320px; max-width: 100%; }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
   .layout {
@@ -160,6 +160,20 @@
     top: 0;
     cursor: pointer;
     user-select: none;
+    white-space: nowrap;
+  }
+  th:hover { color: var(--accent); }
+  th.sort-active { color: var(--accent); }
+  .sort-arrow {
+    display: inline-block;
+    margin-left: 4px;
+    font-size: 10px;
+    opacity: 0.9;
+  }
+  .num-col {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   tbody tr { cursor: pointer; }
   tbody tr:hover { background: var(--row-hover); }
@@ -170,6 +184,10 @@
     font-size: 12px;
     color: var(--muted);
     margin-top: 2px;
+  }
+  .excerpt-label {
+    font-weight: 600;
+    margin-right: 4px;
   }
   .badge {
     display: inline-block;
@@ -251,7 +269,19 @@
     <div class="meta" id="catalog-meta"></div>
   </div>
   <div class="controls">
-    <input id="search-input" type="search" placeholder="Search paths, descriptions, notes, hashes…" aria-label="Search catalog">
+    <input
+      id="search-input"
+      type="search"
+      placeholder='Search: words, "phrase", OR / |, -exclude, (group), ext:pdf, path:, note:…'
+      title='Search syntax (case- &amp; diacritic-insensitive):
+• Space = AND (any order):  budget 2025
+• Exact phrase:  "annual report"
+• Exclude:  -draft  or  -ext:tmp  or  NOT draft
+• Alternation &amp; grouping:  (invoice OR receipt) 2025  |  pdf | docx
+• Field prefixes:  path:  name:  ext:  desc:  note:  hash:  status:  prov:  history:  source:
+• Using status: overrides the Status filter dropdown (e.g. status:missing)'
+      aria-label="Search catalog"
+    >
     <select id="status-filter" aria-label="Status filter">
       <option value="present">Present</option>
       <option value="all">All statuses</option>
@@ -260,12 +290,18 @@
       <option value="source_removed">Source removed</option>
     </select>
     <select id="sort-select" aria-label="Sort order">
-      <option value="name_asc">Name (A-Z)</option>
-      <option value="name_desc">Name (Z-A)</option>
-      <option value="modified_desc">Modified (Newest)</option>
-      <option value="modified_asc">Modified (Oldest)</option>
+      <option value="name_asc">Path (A-Z)</option>
+      <option value="name_desc">Path (Z-A)</option>
+      <option value="type_asc">Type (A-Z)</option>
+      <option value="type_desc">Type (Z-A)</option>
       <option value="size_desc">Size (Largest)</option>
       <option value="size_asc">Size (Smallest)</option>
+      <option value="modified_desc">Modified (Newest)</option>
+      <option value="modified_asc">Modified (Oldest)</option>
+      <option value="status_asc">Status (A-Z)</option>
+      <option value="status_desc">Status (Z-A)</option>
+      <option id="opt-rel-desc" value="relevance_desc" hidden disabled>Relevance (Highest)</option>
+      <option id="opt-rel-asc" value="relevance_asc" hidden disabled>Relevance (Lowest)</option>
     </select>
     <label style="font-size:12px;display:flex;align-items:center;gap:4px;">
       <input type="checkbox" id="subfolders-toggle" checked> Subfolders
@@ -287,12 +323,13 @@
     <div style="overflow-x:auto;">
       <table>
         <thead>
-          <tr>
+          <tr id="table-head-row">
             <th data-sort="name">Path</th>
             <th data-sort="type">Type</th>
-            <th data-sort="size">Size</th>
+            <th data-sort="size" class="num-col">Size</th>
             <th data-sort="modified">Modified</th>
             <th data-sort="status">Status</th>
+            <th id="th-relevance" data-sort="relevance" class="num-col" hidden>Relevance</th>
           </tr>
         </thead>
         <tbody id="entries-tbody"></tbody>
@@ -312,25 +349,642 @@
 <script>
 (function () {
   "use strict";
+
+  // === FILECATALOG_SEARCH_ENGINE_START ===
+  const FIELD_ALIASES = {
+    path: "path",
+    name: "name",
+    ext: "ext",
+    type: "ext",
+    desc: "desc",
+    description: "desc",
+    note: "note",
+    hash: "hash",
+    sha256: "hash",
+    status: "status",
+    prov: "prov",
+    provenance: "prov",
+    history: "history",
+    source: "source"
+  };
+
+  const BREAKDOWN_ORDER = [
+    ["name", "Name"],
+    ["path", "Path"],
+    ["note", "Note"],
+    ["desc", "Description"],
+    ["ext", "Extension"],
+    ["source", "Source"],
+    ["status", "Status"],
+    ["prov", "Provenance"],
+    ["hash", "Hash"],
+    ["history", "History"],
+    ["phrase", "Phrase bonus"]
+  ];
+
+  const RE_COMBINING_MARK = /\p{Mn}/gu;
+  const RE_IS_COMBINING_MARK = /^\p{Mn}$/u;
+  const RE_WORD_CHAR = /^[\p{L}\p{N}]$/u;
+
+  function normalizeText(text) {
+    if (!text) return "";
+    return String(text).normalize("NFD").replace(RE_COMBINING_MARK, "").toLowerCase();
+  }
+
+  function entryBasename(relPath) {
+    const s = String(relPath || "");
+    const idx = s.lastIndexOf("/");
+    return idx === -1 ? s : s.slice(idx + 1);
+  }
+
+  function entryDirname(relPath) {
+    const s = String(relPath || "");
+    const idx = s.lastIndexOf("/");
+    return idx === -1 ? "" : s.slice(0, idx);
+  }
+
+  function isWs(ch) {
+    return /\s/.test(ch);
+  }
+
+  function tokenizeQuery(query) {
+    const tokens = [];
+    const n = query.length;
+    let i = 0;
+
+    function readQuoted(start) {
+      let j = start + 1;
+      let buf = "";
+      while (j < n) {
+        const c = query[j];
+        if (c === "\\" && j + 1 < n && (query[j + 1] === '"' || query[j + 1] === "\\")) {
+          buf += query[j + 1];
+          j += 2;
+          continue;
+        }
+        if (c === '"') {
+          return [buf, j + 1];
+        }
+        buf += c;
+        j += 1;
+      }
+      return [buf, j];
+    }
+
+    while (i < n) {
+      const ch = query[i];
+      if (isWs(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === "(") {
+        tokens.push({ kind: "LPAREN" });
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        tokens.push({ kind: "RPAREN" });
+        i += 1;
+        continue;
+      }
+      if (ch === "|") {
+        tokens.push({ kind: "OR" });
+        i += 1;
+        continue;
+      }
+      if (ch === "-") {
+        if (i + 1 < n && !isWs(query[i + 1]) && query[i + 1] !== ")" && query[i + 1] !== "|") {
+          tokens.push({ kind: "NOT" });
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        const res = readQuoted(i);
+        i = res[1];
+        if (res[0]) {
+          tokens.push({ kind: "TERM", field: null, value: res[0], quoted: true });
+        }
+        continue;
+      }
+
+      const start = i;
+      while (i < n && !isWs(query[i]) && query[i] !== "(" && query[i] !== ")" && query[i] !== "|" && query[i] !== '"') {
+        i += 1;
+      }
+      const word = query.slice(start, i);
+      if (!word) continue;
+
+      if (word.endsWith(":") && i < n && query[i] === '"') {
+        const prefix = word.slice(0, -1).toLowerCase();
+        const canon = Object.prototype.hasOwnProperty.call(FIELD_ALIASES, prefix) ? FIELD_ALIASES[prefix] : null;
+        if (canon !== null) {
+          const res = readQuoted(i);
+          i = res[1];
+          if (res[0]) {
+            tokens.push({ kind: "TERM", field: canon, value: res[0], quoted: true });
+          }
+          continue;
+        }
+      }
+
+      const colonIdx = word.indexOf(":");
+      if (colonIdx > 0) {
+        const prefix = word.slice(0, colonIdx).toLowerCase();
+        const canon = Object.prototype.hasOwnProperty.call(FIELD_ALIASES, prefix) ? FIELD_ALIASES[prefix] : null;
+        if (canon !== null) {
+          const val = word.slice(colonIdx + 1);
+          if (val) {
+            tokens.push({ kind: "TERM", field: canon, value: val, quoted: false });
+          }
+          continue;
+        }
+      }
+
+      if (word === "OR") {
+        tokens.push({ kind: "OR" });
+      } else if (word === "AND") {
+        tokens.push({ kind: "AND" });
+      } else if (word === "NOT") {
+        tokens.push({ kind: "NOT" });
+      } else {
+        tokens.push({ kind: "TERM", field: null, value: word, quoted: false });
+      }
+    }
+    return tokens;
+  }
+
+  function parseQuery(query) {
+    const raw = query || "";
+    const tokens = tokenizeQuery(raw);
+    if (tokens.length === 0) {
+      return { raw: raw, ast: null, positiveTerms: [], hasStatusQualifier: false, isEmpty: true };
+    }
+
+    let pos = 0;
+    const total = tokens.length;
+
+    function peek() {
+      return pos < total ? tokens[pos] : null;
+    }
+
+    function advance() {
+      const tok = tokens[pos];
+      pos += 1;
+      return tok;
+    }
+
+    function parseOr() {
+      const branches = [];
+      const first = parseAnd();
+      if (first !== null) branches.push(first);
+      while (true) {
+        const tok = peek();
+        if (tok === null || tok.kind !== "OR") break;
+        advance();
+        while (peek() !== null && peek().kind === "OR") advance();
+        const nxt = parseAnd();
+        if (nxt !== null) branches.push(nxt);
+      }
+      if (branches.length === 0) return null;
+      if (branches.length === 1) return branches[0];
+      return { type: "OR", children: branches };
+    }
+
+    function parseAnd() {
+      const items = [];
+      while (true) {
+        const tok = peek();
+        if (tok === null || tok.kind === "OR" || tok.kind === "RPAREN") break;
+        if (tok.kind === "AND") {
+          advance();
+          continue;
+        }
+        const item = parseNot();
+        if (item !== null) items.push(item);
+      }
+      if (items.length === 0) return null;
+      if (items.length === 1) return items[0];
+      return { type: "AND", children: items };
+    }
+
+    function parseNot() {
+      const tok = peek();
+      if (tok === null) return null;
+      if (tok.kind === "NOT") {
+        advance();
+        const nxt = peek();
+        if (nxt === null || nxt.kind === "OR" || nxt.kind === "RPAREN" || nxt.kind === "AND") {
+          return null;
+        }
+        const child = parseNot();
+        if (child === null) return null;
+        return { type: "NOT", child: child };
+      }
+      return parsePrimary();
+    }
+
+    function parsePrimary() {
+      const tok = peek();
+      if (tok === null) return null;
+      if (tok.kind === "LPAREN") {
+        advance();
+        const inner = parseOr();
+        if (peek() !== null && peek().kind === "RPAREN") advance();
+        return inner;
+      }
+      if (tok.kind === "TERM") {
+        advance();
+        const norm = normalizeText(tok.value);
+        if (!norm) return null;
+        return {
+          type: "TERM",
+          field: tok.field,
+          rawValue: tok.value,
+          normValue: norm,
+          quoted: tok.quoted
+        };
+      }
+      return null;
+    }
+
+    const topItems = [];
+    while (pos < total) {
+      if (peek() !== null && peek().kind === "RPAREN") {
+        advance();
+        continue;
+      }
+      const node = parseOr();
+      if (node !== null) {
+        topItems.push(node);
+      } else if (pos < total) {
+        advance();
+      }
+    }
+
+    let ast = null;
+    if (topItems.length === 1) {
+      ast = topItems[0];
+    } else if (topItems.length > 1) {
+      ast = { type: "AND", children: topItems };
+    }
+
+    const positiveTerms = [];
+    let hasStatusQualifier = false;
+
+    function walk(node, negated) {
+      if (node === null) return;
+      if (node.type === "TERM") {
+        if (node.field === "status") hasStatusQualifier = true;
+        if (!negated) positiveTerms.push(node);
+      } else if (node.type === "NOT") {
+        walk(node.child, !negated);
+      } else if (node.type === "AND" || node.type === "OR") {
+        for (let k = 0; k < node.children.length; k++) {
+          walk(node.children[k], negated);
+        }
+      }
+    }
+
+    walk(ast, false);
+    return {
+      raw: raw,
+      ast: ast,
+      positiveTerms: positiveTerms,
+      hasStatusQualifier: hasStatusQualifier,
+      isEmpty: ast === null
+    };
+  }
+
+  function buildSearchDoc(entry, sourceLabel) {
+    const rel = entry.rel_path_display || "";
+    return {
+      entryId: entry.entry_id || "",
+      path: normalizeText(rel),
+      name: normalizeText(entryBasename(rel)),
+      dirname: normalizeText(entryDirname(rel)),
+      ext: normalizeText(entry.extension || ""),
+      desc: normalizeText(entry.description || ""),
+      note: normalizeText(entry.note || ""),
+      prov: normalizeText(entry.provenance || ""),
+      status: normalizeText(entry.status || ""),
+      hash: normalizeText(entry.sha256 || ""),
+      history: normalizeText(entry.history_search || ""),
+      source: normalizeText(sourceLabel || "")
+    };
+  }
+
+  function matchExtExact(doc, needleNorm) {
+    const q = needleNorm.trim();
+    if (!q) return false;
+    if (q === "none" || q === "<none>") return doc.ext === "<none>";
+    const qClean = q.replace(/^\.+/, "");
+    if (!qClean) return false;
+    if (qClean.indexOf(".") !== -1) {
+      const suffix = "." + qClean;
+      return doc.name.endsWith(suffix) && doc.name.length > suffix.length;
+    }
+    if (doc.ext === "<none>") return false;
+    return doc.ext.replace(/^\.+/, "") === qClean;
+  }
+
+  function hasWordBoundaryMatch(hay, needle) {
+    if (!hay || !needle) return false;
+    const nLen = needle.length;
+    const hLen = hay.length;
+    let start = 0;
+    while (start <= hLen - nLen) {
+      const idx = hay.indexOf(needle, start);
+      if (idx === -1) return false;
+      const leftOk = idx === 0 || !RE_WORD_CHAR.test(hay[idx - 1]);
+      const rightIdx = idx + nLen;
+      const rightOk = rightIdx === hLen || !RE_WORD_CHAR.test(hay[rightIdx]);
+      if (leftOk && rightOk) return true;
+      start = idx + 1;
+    }
+    return false;
+  }
+
+  function isExactNameOrStem(nameNorm, needle) {
+    if (!nameNorm || !needle) return false;
+    if (nameNorm === needle) return true;
+    const dot = nameNorm.lastIndexOf(".");
+    if (dot > 0 && nameNorm.slice(0, dot) === needle) return true;
+    return false;
+  }
+
+  function termMatches(doc, term) {
+    const needle = term.normValue;
+    const f = term.field;
+    if (f === null) {
+      return (
+        doc.path.indexOf(needle) !== -1 ||
+        doc.ext.indexOf(needle) !== -1 ||
+        doc.desc.indexOf(needle) !== -1 ||
+        doc.note.indexOf(needle) !== -1 ||
+        doc.prov.indexOf(needle) !== -1 ||
+        doc.status.indexOf(needle) !== -1 ||
+        doc.hash.indexOf(needle) !== -1 ||
+        doc.history.indexOf(needle) !== -1 ||
+        doc.source.indexOf(needle) !== -1
+      );
+    }
+    if (f === "path") return doc.path.indexOf(needle) !== -1;
+    if (f === "name") return doc.name.indexOf(needle) !== -1;
+    if (f === "ext") return matchExtExact(doc, needle);
+    if (f === "desc") return doc.desc.indexOf(needle) !== -1;
+    if (f === "note") return doc.note.indexOf(needle) !== -1;
+    if (f === "hash") return doc.hash.indexOf(needle) !== -1;
+    if (f === "status") return doc.status.indexOf(needle) !== -1;
+    if (f === "prov") return doc.prov.indexOf(needle) !== -1;
+    if (f === "history") return doc.history.indexOf(needle) !== -1;
+    if (f === "source") return doc.source.indexOf(needle) !== -1;
+    return false;
+  }
+
+  function evalNode(doc, node) {
+    if (node.type === "TERM") return termMatches(doc, node);
+    if (node.type === "NOT") return !evalNode(doc, node.child);
+    if (node.type === "AND") {
+      for (let i = 0; i < node.children.length; i++) {
+        if (!evalNode(doc, node.children[i])) return false;
+      }
+      return true;
+    }
+    if (node.type === "OR") {
+      for (let i = 0; i < node.children.length; i++) {
+        if (evalNode(doc, node.children[i])) return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function matchesDocument(doc, parsed) {
+    if (parsed.ast === null) return true;
+    return evalNode(doc, parsed.ast);
+  }
+
+  function scoreDocument(doc, parsed) {
+    if (parsed.ast === null) return { score: 0, tooltip: "" };
+    if (parsed.positiveTerms.length === 0) {
+      return { score: 0, tooltip: "0 pts — exclusion filter match" };
+    }
+
+    const seenTerms = new Set();
+    const byCat = Object.create(null);
+
+    function addPts(cat, pts) {
+      if (pts > 0) byCat[cat] = (byCat[cat] || 0) + pts;
+    }
+
+    for (let i = 0; i < parsed.positiveTerms.length; i++) {
+      const term = parsed.positiveTerms[i];
+      const key = (term.field || "") + "\u0000" + term.normValue + "\u0000" + (term.quoted ? "1" : "0");
+      if (seenTerms.has(key)) continue;
+      seenTerms.add(key);
+
+      const needle = term.normValue;
+      const f = term.field;
+      let matchedAny = false;
+
+      if (f === null) {
+        if (doc.name.indexOf(needle) !== -1) {
+          let pts = 12;
+          if (isExactNameOrStem(doc.name, needle)) {
+            pts += 6;
+          } else if (hasWordBoundaryMatch(doc.name, needle)) {
+            pts += 3;
+          }
+          addPts("name", pts);
+          matchedAny = true;
+        }
+        if ((doc.dirname && doc.dirname.indexOf(needle) !== -1) || (needle.indexOf("/") !== -1 && doc.path.indexOf(needle) !== -1)) {
+          addPts("path", 8);
+          matchedAny = true;
+        }
+        if (doc.note.indexOf(needle) !== -1) { addPts("note", 7); matchedAny = true; }
+        if (doc.desc.indexOf(needle) !== -1) { addPts("desc", 5); matchedAny = true; }
+        if (doc.ext.indexOf(needle) !== -1) { addPts("ext", 4); matchedAny = true; }
+        if (doc.source.indexOf(needle) !== -1) { addPts("source", 4); matchedAny = true; }
+        if (doc.status.indexOf(needle) !== -1) { addPts("status", 4); matchedAny = true; }
+        if (doc.prov.indexOf(needle) !== -1) { addPts("prov", 4); matchedAny = true; }
+        if (doc.hash.indexOf(needle) !== -1) { addPts("hash", 4); matchedAny = true; }
+        if (doc.history.indexOf(needle) !== -1) { addPts("history", 2); matchedAny = true; }
+      } else if (f === "name") {
+        if (doc.name.indexOf(needle) !== -1) {
+          let pts = 12;
+          if (isExactNameOrStem(doc.name, needle)) {
+            pts += 6;
+          } else if (hasWordBoundaryMatch(doc.name, needle)) {
+            pts += 3;
+          }
+          addPts("name", pts);
+          matchedAny = true;
+        }
+      } else if (f === "path") {
+        if (doc.path.indexOf(needle) !== -1) {
+          addPts("path", 8);
+          if (doc.name.indexOf(needle) !== -1) addPts("name", 4);
+          matchedAny = true;
+        }
+      } else if (f === "note") {
+        if (doc.note.indexOf(needle) !== -1) { addPts("note", 7); matchedAny = true; }
+      } else if (f === "desc") {
+        if (doc.desc.indexOf(needle) !== -1) { addPts("desc", 5); matchedAny = true; }
+      } else if (f === "ext") {
+        if (matchExtExact(doc, needle)) { addPts("ext", 4); matchedAny = true; }
+      } else if (f === "source") {
+        if (doc.source.indexOf(needle) !== -1) { addPts("source", 4); matchedAny = true; }
+      } else if (f === "status") {
+        if (doc.status.indexOf(needle) !== -1) { addPts("status", 4); matchedAny = true; }
+      } else if (f === "prov") {
+        if (doc.prov.indexOf(needle) !== -1) { addPts("prov", 4); matchedAny = true; }
+      } else if (f === "hash") {
+        if (doc.hash.indexOf(needle) !== -1) { addPts("hash", 4); matchedAny = true; }
+      } else if (f === "history") {
+        if (doc.history.indexOf(needle) !== -1) { addPts("history", 2); matchedAny = true; }
+      }
+
+      if (matchedAny && term.quoted && needle.indexOf(" ") !== -1) {
+        addPts("phrase", 2);
+      }
+    }
+
+    let total = 0;
+    const parts = [];
+    for (let i = 0; i < BREAKDOWN_ORDER.length; i++) {
+      const k = BREAKDOWN_ORDER[i][0];
+      const label = BREAKDOWN_ORDER[i][1];
+      const pts = byCat[k] || 0;
+      if (pts > 0) {
+        total += pts;
+        parts.push(label + " (+" + pts + ")");
+      }
+    }
+    const tooltip = parts.length > 0 ? total + " pts — " + parts.join(", ") : total + " pts";
+    return { score: total, tooltip: tooltip };
+  }
+
+  function highlightTermsForFields(parsed, fields) {
+    if (!parsed || parsed.ast === null || parsed.positiveTerms.length === 0) return [];
+    const allowed = Array.isArray(fields) ? new Set(fields) : null;
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < parsed.positiveTerms.length; i++) {
+      const t = parsed.positiveTerms[i];
+      if (allowed !== null && t.field !== null && !allowed.has(t.field)) continue;
+      let val = t.normValue;
+      if (t.field === "ext") {
+        val = (val === "none" || val === "<none>") ? "<none>" : val.replace(/^\.+/, "");
+      }
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
+    }
+    return out;
+  }
+
+  function normalizeWithSpans(raw) {
+    const normChars = [];
+    const spans = [];
+    const n = raw.length;
+    let i = 0;
+    while (i < n) {
+      const start = i;
+      const cp = raw.codePointAt(i);
+      i += cp > 0xffff ? 2 : 1;
+      while (i < n) {
+        const nextCp = raw.codePointAt(i);
+        const nextLen = nextCp > 0xffff ? 2 : 1;
+        const nextStr = raw.slice(i, i + nextLen);
+        if (!RE_IS_COMBINING_MARK.test(nextStr)) break;
+        i += nextLen;
+      }
+      const cluster = raw.slice(start, i);
+      const normCluster = normalizeText(cluster);
+      for (let k = 0; k < normCluster.length; k++) {
+        normChars.push(normCluster[k]);
+        spans.push([start, i]);
+      }
+    }
+    return { normStr: normChars.join(""), spans: spans };
+  }
+
+  function findHighlightSpans(raw, normNeedles) {
+    if (!raw || !normNeedles || normNeedles.length === 0) return [];
+    const res = normalizeWithSpans(raw);
+    const normStr = res.normStr;
+    const charSpans = res.spans;
+    if (!normStr) return [];
+
+    const rawHits = [];
+    for (let i = 0; i < normNeedles.length; i++) {
+      const needle = normNeedles[i];
+      if (!needle) continue;
+      const nLen = needle.length;
+      let pos = 0;
+      while (true) {
+        const idx = normStr.indexOf(needle, pos);
+        if (idx === -1) break;
+        rawHits.push([charSpans[idx][0], charSpans[idx + nLen - 1][1]]);
+        pos = idx + nLen;
+      }
+    }
+    if (rawHits.length === 0) return [];
+    rawHits.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const merged = [rawHits[0]];
+    for (let i = 1; i < rawHits.length; i++) {
+      const prev = merged[merged.length - 1];
+      if (rawHits[i][0] <= prev[1]) {
+        if (rawHits[i][1] > prev[1]) prev[1] = rawHits[i][1];
+      } else {
+        merged.push(rawHits[i]);
+      }
+    }
+    return merged;
+  }
+  // === FILECATALOG_SEARCH_ENGINE_END ===
+
   const rawEl = document.getElementById("catalog-data");
   const DATA = JSON.parse(rawEl.textContent || "{}");
   const SOURCES = new Map((DATA.sources || []).map(s => [s.source_id, s]));
   const ENTRIES = DATA.entries || [];
   const RELATED = DATA.related || {};
 
+  // Pre-build normalized SearchDocuments once for instant interactive filtering
+  const SEARCH_DOCS = new Map();
+  for (const e of ENTRIES) {
+    const src = SOURCES.get(e.source_id);
+    SEARCH_DOCS.set(e.entry_id, buildSearchDoc(e, src ? src.label : ""));
+  }
+
   let activeFolder = { sourceId: null, folder: "" };
   let selectedEntryId = null;
+  let currentSortCol = "name";
+  let currentSortDir = "asc";
+  let lastParsedQuery = parseQuery("");
 
   const titleEl = document.getElementById("catalog-title");
   const metaEl = document.getElementById("catalog-meta");
   const searchEl = document.getElementById("search-input");
   const statusEl = document.getElementById("status-filter");
   const sortEl = document.getElementById("sort-select");
+  const optRelDesc = document.getElementById("opt-rel-desc");
+  const optRelAsc = document.getElementById("opt-rel-asc");
+  const thRelevance = document.getElementById("th-relevance");
   const subEl = document.getElementById("subfolders-toggle");
   const treeEl = document.getElementById("folder-tree");
   const tbodyEl = document.getElementById("entries-tbody");
   const countEl = document.getElementById("result-count");
   const detailsEl = document.getElementById("details-body");
+  const headerCells = Array.from(document.querySelectorAll("#table-head-row th[data-sort]"));
+
+  // Preserve original header labels so sort arrows can be updated safely via DOM
+  const HEADER_LABELS = new Map(headerCells.map(th => [th.getAttribute("data-sort"), th.textContent]));
 
   titleEl.textContent = DATA.title || "File catalog";
   metaEl.textContent = "Generated " + (DATA.generated_utc || "") + " • " + ENTRIES.length + " cataloged file(s)";
@@ -339,31 +993,77 @@
     while (node.firstChild) node.removeChild(node.firstChild);
   }
 
-  function appendHighlighted(container, text, query) {
-    const str = String(text || "");
-    const q = (query || "").trim();
-    if (!q) {
+  function appendSpansHighlighted(container, str, spans) {
+    if (!spans || spans.length === 0) {
       container.appendChild(document.createTextNode(str));
       return;
     }
-    const lower = str.toLowerCase();
-    const ql = q.toLowerCase();
-    let idx = 0;
-    while (idx < str.length) {
-      const hit = lower.indexOf(ql, idx);
-      if (hit === -1) {
-        container.appendChild(document.createTextNode(str.slice(idx)));
-        break;
-      }
-      if (hit > idx) {
-        container.appendChild(document.createTextNode(str.slice(idx, hit)));
+    let last = 0;
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i][0];
+      const e = spans[i][1];
+      if (s > last) {
+        container.appendChild(document.createTextNode(str.slice(last, s)));
       }
       const mark = document.createElement("mark");
       mark.className = "hl";
-      mark.textContent = str.slice(hit, hit + q.length);
+      mark.textContent = str.slice(s, e);
       container.appendChild(mark);
-      idx = hit + q.length;
+      last = e;
     }
+    if (last < str.length) {
+      container.appendChild(document.createTextNode(str.slice(last)));
+    }
+  }
+
+  function appendHighlighted(container, text, parsed, fields) {
+    const str = String(text || "");
+    const needles = highlightTermsForFields(parsed, fields);
+    if (needles.length === 0) {
+      container.appendChild(document.createTextNode(str));
+      return;
+    }
+    const spans = findHighlightSpans(str, needles);
+    appendSpansHighlighted(container, str, spans);
+  }
+
+  function appendHighlightedPath(container, relPath, parsed) {
+    const str = String(relPath || "");
+    if (!parsed || parsed.isEmpty) {
+      container.appendChild(document.createTextNode(str));
+      return;
+    }
+    const idx = str.lastIndexOf("/");
+    if (idx === -1) {
+      appendHighlighted(container, str, parsed, ["path", "name"]);
+      return;
+    }
+    const pathNeedles = highlightTermsForFields(parsed, ["path"]);
+    const nameNeedles = highlightTermsForFields(parsed, ["name"]);
+    let spans = findHighlightSpans(str, pathNeedles);
+    if (nameNeedles.length > 0) {
+      const basePart = str.slice(idx + 1);
+      const baseSpans = findHighlightSpans(basePart, nameNeedles);
+      const offset = idx + 1;
+      for (let i = 0; i < baseSpans.length; i++) {
+        spans.push([baseSpans[i][0] + offset, baseSpans[i][1] + offset]);
+      }
+    }
+    if (spans.length === 0) {
+      container.appendChild(document.createTextNode(str));
+      return;
+    }
+    spans.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const merged = [spans[0]];
+    for (let i = 1; i < spans.length; i++) {
+      const prev = merged[merged.length - 1];
+      if (spans[i][0] <= prev[1]) {
+        if (spans[i][1] > prev[1]) prev[1] = spans[i][1];
+      } else {
+        merged.push(spans[i]);
+      }
+    }
+    appendSpansHighlighted(container, str, merged);
   }
 
   function formatSize(bytes) {
@@ -395,6 +1095,42 @@
   function entryDir(relPath) {
     const idx = relPath.lastIndexOf("/");
     return idx === -1 ? "" : relPath.slice(0, idx);
+  }
+
+  function syncSortControls(searchActive) {
+    optRelDesc.hidden = !searchActive;
+    optRelDesc.disabled = !searchActive;
+    optRelAsc.hidden = !searchActive;
+    optRelAsc.disabled = !searchActive;
+    thRelevance.hidden = !searchActive;
+
+    if (!searchActive && currentSortCol === "relevance") {
+      currentSortCol = "name";
+      currentSortDir = "asc";
+    }
+
+    const modeVal = currentSortCol + "_" + currentSortDir;
+    if (sortEl.value !== modeVal) {
+      sortEl.value = modeVal;
+    }
+
+    for (const th of headerCells) {
+      const col = th.getAttribute("data-sort");
+      const baseLabel = HEADER_LABELS.get(col) || col;
+      clearNode(th);
+      th.appendChild(document.createTextNode(baseLabel));
+      if (col === currentSortCol) {
+        th.classList.add("sort-active");
+        th.setAttribute("aria-sort", currentSortDir === "asc" ? "ascending" : "descending");
+        const arrow = document.createElement("span");
+        arrow.className = "sort-arrow";
+        arrow.textContent = currentSortDir === "asc" ? "▲" : "▼";
+        th.appendChild(arrow);
+      } else {
+        th.classList.remove("sort-active");
+        th.removeAttribute("aria-sort");
+      }
+    }
   }
 
   function buildFolderTree() {
@@ -441,43 +1177,40 @@
     }
   }
 
-  function findExcerpt(entry, query) {
-    const q = query.trim().toLowerCase();
-    if (!q) return "";
-    const fields = [entry.description || "", entry.note || "", entry.provenance || ""];
-    for (const f of fields) {
-      const pos = f.toLowerCase().indexOf(q);
-      if (pos !== -1) {
-        const start = Math.max(0, pos - 40);
-        const end = Math.min(f.length, pos + q.length + 60);
-        return (start > 0 ? "…" : "") + f.slice(start, end) + (end < f.length ? "…" : "");
-      }
+  function findExcerpts(entry, parsed) {
+    if (!parsed || parsed.isEmpty || parsed.positiveTerms.length === 0) return [];
+    const candidates = [
+      { label: "Description", text: entry.description || "", fields: ["desc"] },
+      { label: "Note", text: entry.note || "", fields: ["note"] },
+      { label: "Provenance", text: entry.provenance || "", fields: ["prov"] },
+      { label: "History", text: entry.history_search || "", fields: ["history"] }
+    ];
+    const excerpts = [];
+    for (const c of candidates) {
+      if (!c.text) continue;
+      const needles = highlightTermsForFields(parsed, c.fields);
+      if (needles.length === 0) continue;
+      const spans = findHighlightSpans(c.text, needles);
+      if (spans.length === 0) continue;
+      const first = spans[0];
+      const start = Math.max(0, first[0] - 40);
+      const end = Math.min(c.text.length, first[1] + 60);
+      const snippet = (start > 0 ? "…" : "") + c.text.slice(start, end) + (end < c.text.length ? "…" : "");
+      excerpts.push({ label: c.label, snippet: snippet, fields: c.fields });
+      if (excerpts.length >= 2) break;
     }
-    return "";
+    return excerpts;
   }
 
-  function matchesSearch(entry, query) {
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    const hay = [
-      entry.rel_path_display,
-      entry.description,
-      entry.note,
-      entry.provenance,
-      entry.status,
-      entry.sha256 || "",
-      entry.history_search || ""
-    ].join("\n").toLowerCase();
-    return hay.indexOf(q) !== -1;
-  }
-
-  function filteredEntries() {
+  function filteredEntries(parsed) {
     const statusVal = statusEl.value;
-    const query = searchEl.value || "";
     const includeSub = subEl.checked;
+    const searchActive = !parsed.isEmpty;
+    const statusOverride = parsed.hasStatusQualifier;
+    const scores = new Map();
 
     const list = ENTRIES.filter(e => {
-      if (statusVal !== "all" && e.status !== statusVal) return false;
+      if (!statusOverride && statusVal !== "all" && e.status !== statusVal) return false;
       if (activeFolder.sourceId !== null) {
         if (e.source_id !== activeFolder.sourceId) return false;
         const dir = entryDir(e.rel_path_display);
@@ -489,32 +1222,70 @@
           if (dir !== activeFolder.folder) return false;
         }
       }
-      return matchesSearch(e, query);
+      if (!searchActive) return true;
+      const doc = SEARCH_DOCS.get(e.entry_id);
+      if (!doc || !matchesDocument(doc, parsed)) return false;
+      scores.set(e.entry_id, scoreDocument(doc, parsed));
+      return true;
     });
 
-    const sortMode = sortEl.value;
+    const col = currentSortCol;
+    const dir = currentSortDir === "desc" ? -1 : 1;
+
     list.sort((a, b) => {
-      if (sortMode === "name_asc") return compareNaturalPath(a.rel_path_display, b.rel_path_display);
-      if (sortMode === "name_desc") return compareNaturalPath(b.rel_path_display, a.rel_path_display);
-      if (sortMode === "modified_desc") return ((b.mtime_ns || 0) - (a.mtime_ns || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
-      if (sortMode === "modified_asc") return ((a.mtime_ns || 0) - (b.mtime_ns || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
-      if (sortMode === "size_desc") return ((b.size_bytes || 0) - (a.size_bytes || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
-      if (sortMode === "size_asc") return ((a.size_bytes || 0) - (b.size_bytes || 0)) || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      if (col === "relevance" && searchActive) {
+        const sa = (scores.get(a.entry_id) || { score: 0 }).score;
+        const sb = (scores.get(b.entry_id) || { score: 0 }).score;
+        const cmp = (sa - sb) * dir;
+        if (cmp !== 0) return cmp;
+        return compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      }
+      if (col === "name") {
+        return compareNaturalPath(a.rel_path_display, b.rel_path_display) * dir;
+      }
+      if (col === "type") {
+        const cmp = naturalCollator.compare(a.extension || "", b.extension || "") * dir;
+        return cmp || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      }
+      if (col === "size") {
+        const cmp = ((a.size_bytes ?? -1) - (b.size_bytes ?? -1)) * dir;
+        return cmp || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      }
+      if (col === "modified") {
+        const cmp = ((a.mtime_ns ?? -1) - (b.mtime_ns ?? -1)) * dir;
+        return cmp || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      }
+      if (col === "status") {
+        const cmp = naturalCollator.compare(a.status || "", b.status || "") * dir;
+        return cmp || compareNaturalPath(a.rel_path_display, b.rel_path_display);
+      }
       return 0;
     });
-    return list;
+
+    return { list: list, scores: scores };
   }
 
   function renderTable() {
-    const list = filteredEntries();
-    const query = searchEl.value || "";
-    countEl.textContent = list.length + " shown";
+    const parsed = parseQuery(searchEl.value || "");
+    lastParsedQuery = parsed;
+    const searchActive = !parsed.isEmpty;
+    syncSortControls(searchActive);
+
+    const res = filteredEntries(parsed);
+    const list = res.list;
+    const scores = res.scores;
+
+    let countText = list.length + " shown";
+    if (parsed.hasStatusQualifier && statusEl.value !== "all") {
+      countText += " (status overridden by query)";
+    }
+    countEl.textContent = countText;
     clearNode(tbodyEl);
 
     if (list.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 5;
+      td.colSpan = searchActive ? 6 : 5;
       td.className = "empty-state";
       td.textContent = "No matching files.";
       tr.appendChild(td);
@@ -533,19 +1304,26 @@
 
       const tdPath = document.createElement("td");
       tdPath.className = "path-cell";
-      appendHighlighted(tdPath, e.rel_path_display, query);
-      const exc = findExcerpt(e, query);
-      if (exc) {
+      appendHighlightedPath(tdPath, e.rel_path_display, parsed);
+      const excerpts = findExcerpts(e, parsed);
+      for (const ex of excerpts) {
         const sp = document.createElement("span");
         sp.className = "excerpt";
-        appendHighlighted(sp, exc, query);
+        if (excerpts.length > 1 || ex.label !== "Description") {
+          const lbl = document.createElement("span");
+          lbl.className = "excerpt-label";
+          lbl.textContent = ex.label + ":";
+          sp.appendChild(lbl);
+        }
+        appendHighlighted(sp, ex.snippet, parsed, ex.fields);
         tdPath.appendChild(sp);
       }
 
       const tdType = document.createElement("td");
-      tdType.textContent = e.extension;
+      appendHighlighted(tdType, e.extension, parsed, ["ext"]);
 
       const tdSize = document.createElement("td");
+      tdSize.className = "num-col";
       tdSize.textContent = formatSize(e.size_bytes);
 
       const tdMod = document.createElement("td");
@@ -554,7 +1332,7 @@
       const tdStatus = document.createElement("td");
       const badge = document.createElement("span");
       badge.className = "badge badge-" + e.status;
-      badge.textContent = e.status;
+      appendHighlighted(badge, e.status, parsed, ["status"]);
       tdStatus.appendChild(badge);
 
       tr.appendChild(tdPath);
@@ -562,17 +1340,31 @@
       tr.appendChild(tdSize);
       tr.appendChild(tdMod);
       tr.appendChild(tdStatus);
+
+      if (searchActive) {
+        const rel = scores.get(e.entry_id) || { score: 0, tooltip: "" };
+        const tdRel = document.createElement("td");
+        tdRel.className = "num-col";
+        tdRel.textContent = String(rel.score);
+        if (rel.tooltip) tdRel.title = rel.tooltip;
+        tr.appendChild(tdRel);
+      }
+
       tbodyEl.appendChild(tr);
     }
   }
 
-  function addKV(grid, k, v) {
+  function addKV(grid, k, v, parsed, fields) {
     const dk = document.createElement("div");
     dk.className = "kv-k";
     dk.textContent = k;
     const dv = document.createElement("div");
     dv.className = "kv-v";
-    dv.textContent = v;
+    if (parsed && fields !== undefined) {
+      appendHighlighted(dv, v, parsed, fields);
+    } else {
+      dv.textContent = v;
+    }
     grid.appendChild(dk);
     grid.appendChild(dv);
   }
@@ -586,17 +1378,21 @@
       detailsEl.appendChild(empty);
       return;
     }
-    const query = searchEl.value || "";
+    const parsed = lastParsedQuery || parseQuery(searchEl.value || "");
     const src = SOURCES.get(e.source_id);
+    const srcLabel = src ? src.label : e.source_id;
 
     const h2 = document.createElement("h2");
-    appendHighlighted(h2, e.rel_path_display, query);
+    appendHighlightedPath(h2, e.rel_path_display, parsed);
     detailsEl.appendChild(h2);
 
     const prov = document.createElement("div");
     prov.style.fontSize = "12px";
     prov.style.color = "var(--muted)";
-    appendHighlighted(prov, "Source: " + (src ? src.label : e.source_id) + " • Provenance: " + e.provenance, query);
+    prov.appendChild(document.createTextNode("Source: "));
+    appendHighlighted(prov, srcLabel, parsed, ["source"]);
+    prov.appendChild(document.createTextNode(" • Provenance: "));
+    appendHighlighted(prov, e.provenance, parsed, ["prov"]);
     detailsEl.appendChild(prov);
 
     // Actions: Copy Local Path + relative / file:/// link (when healthy & present)
@@ -639,7 +1435,7 @@
     descSec.appendChild(descH);
     const descP = document.createElement("div");
     descP.className = "desc-text";
-    appendHighlighted(descP, e.description || "(No description)", query);
+    appendHighlighted(descP, e.description || "(No description)", parsed, ["desc"]);
     descSec.appendChild(descP);
     detailsEl.appendChild(descSec);
 
@@ -651,7 +1447,7 @@
     noteSec.appendChild(noteH);
     const noteP = document.createElement("div");
     noteP.className = "note-text";
-    appendHighlighted(noteP, e.note || "(No note)", query);
+    appendHighlighted(noteP, e.note || "(No note)", parsed, ["note"]);
     noteSec.appendChild(noteP);
     detailsEl.appendChild(noteSec);
 
@@ -663,14 +1459,15 @@
     metaSec.appendChild(metaH);
     const grid = document.createElement("div");
     grid.className = "kv-grid";
-    addKV(grid, "Entry ID", e.entry_id);
-    addKV(grid, "Status", e.status);
-    addKV(grid, "Extension", e.extension);
+    addKV(grid, "Entry ID", e.entry_id, parsed, []);
+    addKV(grid, "Source", srcLabel, parsed, ["source"]);
+    addKV(grid, "Status", e.status, parsed, ["status"]);
+    addKV(grid, "Extension", e.extension, parsed, ["ext"]);
     addKV(grid, "Size", formatSize(e.size_bytes));
     addKV(grid, "Modified", formatDate(e.mtime_utc));
     addKV(grid, "First Seen", formatDate(e.first_seen_utc));
     addKV(grid, "Last Seen", formatDate(e.last_seen_utc));
-    addKV(grid, "SHA-256", e.sha256 || "—");
+    addKV(grid, "SHA-256", e.sha256 || "—", parsed, ["hash"]);
     if (e.local_path) addKV(grid, "Local Path", e.local_path);
     metaSec.appendChild(grid);
     detailsEl.appendChild(metaSec);
@@ -688,7 +1485,10 @@
         for (const p of peers) {
           const card = document.createElement("div");
           card.className = "rel-card";
-          card.textContent = p.rel_path_display + " [" + p.status + "]";
+          appendHighlightedPath(card, p.rel_path_display, parsed);
+          card.appendChild(document.createTextNode(" ["));
+          appendHighlighted(card, p.status, parsed, ["status"]);
+          card.appendChild(document.createTextNode("]"));
           relSec.appendChild(card);
         }
         detailsEl.appendChild(relSec);
@@ -710,18 +1510,43 @@
       }
       const top = document.createElement("div");
       top.style.fontWeight = "600";
-      appendHighlighted(top, line, query);
+      appendHighlighted(top, line, parsed, ["history"]);
       card.appendChild(top);
       if (r.ai_changes_excerpt) {
         const ch = document.createElement("div");
         ch.style.color = "var(--muted)";
-        appendHighlighted(ch, "Changes: " + r.ai_changes_excerpt, query);
+        appendHighlighted(ch, "Changes: " + r.ai_changes_excerpt, parsed, ["history"]);
         card.appendChild(ch);
       }
       histSec.appendChild(card);
     }
     detailsEl.appendChild(histSec);
   }
+
+  for (const th of headerCells) {
+    th.addEventListener("click", function () {
+      const col = th.getAttribute("data-sort");
+      if (!col) return;
+      if (col === "relevance" && lastParsedQuery.isEmpty) return;
+      if (currentSortCol === col) {
+        currentSortDir = currentSortDir === "asc" ? "desc" : "asc";
+      } else {
+        currentSortCol = col;
+        currentSortDir = (col === "relevance" || col === "size" || col === "modified") ? "desc" : "asc";
+      }
+      renderTable();
+    });
+  }
+
+  sortEl.addEventListener("change", function () {
+    const val = sortEl.value || "name_asc";
+    const idx = val.lastIndexOf("_");
+    if (idx !== -1) {
+      currentSortCol = val.slice(0, idx);
+      currentSortDir = val.slice(idx + 1);
+    }
+    renderTable();
+  });
 
   searchEl.addEventListener("input", function () {
     renderTable();
@@ -731,7 +1556,6 @@
     }
   });
   statusEl.addEventListener("change", renderTable);
-  sortEl.addEventListener("change", renderTable);
   subEl.addEventListener("change", renderTable);
 
   buildFolderTree();

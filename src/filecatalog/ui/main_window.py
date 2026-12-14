@@ -75,37 +75,30 @@ from filecatalog.scanner.relocation import (
     resolve_all_sources,
 )
 from filecatalog.scanner.rules import ScanRules, escape_glob_literal
+from filecatalog.search import (
+    SEARCH_PLACEHOLDER,
+    SEARCH_TOOLTIP,
+    SearchDocument,
+    evaluate_documents,
+    highlight_html_text,
+    highlight_path_html,
+    parse_query,
+)
 from filecatalog.ui.dialogs.batch_notes_dialog import BatchNotesDialog
 from filecatalog.ui.dialogs.moves_dialog import MovesDialog
 from filecatalog.ui.dialogs.preflight_dialog import PreflightRegenerateDialog
 from filecatalog.ui.dialogs.reconnect_dialog import ReconnectSourcesDialog
 from filecatalog.ui.dialogs.rules_ai_dialog import RulesAIDialog
 from filecatalog.ui.dialogs.sources_dialog import SourcesDialog
-from filecatalog.ui.models import CatalogTableModel, _entry_dir, format_mtime, format_size
+from filecatalog.ui.models import (
+    RELEVANCE_COLUMN,
+    CatalogTableModel,
+    _entry_dir,
+    format_mtime,
+    format_size,
+)
 from filecatalog.ui.theme import apply_system_theme
 from filecatalog.ui.workers import HtmlExportWorker, ScanWorker
-
-
-def highlight_html_text(text: str, query: str) -> str:
-    """Safely HTML-escape text and highlight literal case-insensitive query matches in #fff2ad."""
-    raw = text or ""
-    q = (query or "").strip()
-    if not q:
-        return html.escape(raw).replace("\n", "<br>")
-    pattern = re.compile(re.escape(q), re.IGNORECASE)
-    parts: list[str] = []
-    last = 0
-    for m in pattern.finditer(raw):
-        if m.start() > last:
-            parts.append(html.escape(raw[last : m.start()]))
-        parts.append(
-            f'<span style="background-color:#fff2ad;color:#111111;">'
-            f"{html.escape(m.group(0))}</span>"
-        )
-        last = m.end()
-    if last < len(raw):
-        parts.append(html.escape(raw[last:]))
-    return "".join(parts).replace("\n", "<br>")
 
 
 def _format_provenance(entry: EntryRecord) -> str:
@@ -200,6 +193,8 @@ class MainWindow(QMainWindow):
         self._html_worker: Optional[HtmlExportWorker] = None
         self._current_entry_id: Optional[str] = None
         self._active_extension_filter: Optional[set[str]] = None
+        self._search_docs: Optional[list[SearchDocument]] = None
+        self._last_sort_col: int = 0
         self._full_history_expanded = False
         self._related_expanded = False
 
@@ -358,9 +353,8 @@ class MainWindow(QMainWindow):
         # Search & filter strip
         top_bar = QHBoxLayout()
         self.search_edit = QLineEdit(central)
-        self.search_edit.setPlaceholderText(
-            "Instant search (FTS5 + literal): paths, descriptions, notes, provenance, hashes…"
-        )
+        self.search_edit.setPlaceholderText(SEARCH_PLACEHOLDER)
+        self.search_edit.setToolTip(SEARCH_TOOLTIP)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._on_filters_changed)
         top_bar.addWidget(self.search_edit, 1)
@@ -412,6 +406,9 @@ class MainWindow(QMainWindow):
         self.table_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_view.horizontalHeader().sectionHandleDoubleClicked.connect(
             self.table_view.resizeColumnToContents
+        )
+        self.table_view.horizontalHeader().sortIndicatorChanged.connect(
+            self._on_sort_indicator_changed
         )
         self.table_view.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table_view.doubleClicked.connect(self._on_table_double_clicked)
@@ -664,6 +661,9 @@ class MainWindow(QMainWindow):
             repo = CatalogRepository(conn)
             entries = repo.list_entries()
             source_labels = {s.source_id: s.label for s in self.cfg.sources}
+            self._search_docs = repo.build_search_documents(
+                entries=entries, source_labels=source_labels
+            )
             self.table_model.set_entries(entries, source_labels)
             self._rebuild_folder_tree(entries)
             self._on_filters_changed()
@@ -749,6 +749,17 @@ class MainWindow(QMainWindow):
     def _on_tree_selection_changed(self, *_args) -> None:
         self._on_filters_changed()
 
+    def _on_sort_indicator_changed(self, logical_index: int, order: Qt.SortOrder) -> None:
+        prev = self._last_sort_col
+        self._last_sort_col = logical_index
+        # When clicking into the dynamic Relevance column for the first time, sort highest points first
+        if (
+            logical_index == RELEVANCE_COLUMN
+            and prev != RELEVANCE_COLUMN
+            and order == Qt.SortOrder.AscendingOrder
+        ):
+            self.table_view.sortByColumn(RELEVANCE_COLUMN, Qt.SortOrder.DescendingOrder)
+
     def _on_filters_changed(self, *_args) -> None:
         if self.catalog_dir is None:
             return
@@ -757,23 +768,44 @@ class MainWindow(QMainWindow):
         include_sub = self.subfolders_cb.isChecked()
         q = self.search_edit.text().strip()
 
-        search_ids: Optional[set[str]] = None
-        if q:
-            conn = connect(self.catalog_dir)
-            try:
-                search_ids = CatalogRepository(conn).search_entry_ids(q)
-            finally:
-                conn.close()
+        parsed = parse_query(q)
+        search_scores = None
+        if not parsed.is_empty:
+            if self._search_docs is None:
+                source_labels = {s.source_id: s.label for s in self.cfg.sources} if self.cfg else {}
+                conn = connect(self.catalog_dir)
+                try:
+                    self._search_docs = CatalogRepository(conn).build_search_documents(
+                        source_labels=source_labels
+                    )
+                finally:
+                    conn.close()
+            parsed, search_scores = evaluate_documents(self._search_docs, q)
 
         self.table_model.set_filters(
             source_id=src_id,
             folder=folder,
             status=status,
             include_subfolders=include_sub,
-            search_ids=search_ids,
+            search_scores=search_scores,
+            search_active=not parsed.is_empty,
+            status_override=parsed.has_status_qualifier,
             extensions=self._active_extension_filter,
         )
-        self.statusBar().showMessage(f"{self.table_model.rowCount()} file(s) shown")
+
+        # Keep header sort indicator synced if clearing search removed the Relevance column
+        header = self.table_view.horizontalHeader()
+        if header.sortIndicatorSection() != self.table_model.sort_column:
+            header.blockSignals(True)
+            header.setSortIndicator(self.table_model.sort_column, self.table_model.sort_order)
+            header.blockSignals(False)
+            self._last_sort_col = self.table_model.sort_column
+
+        count = self.table_model.rowCount()
+        if parsed.has_status_qualifier and status != "all":
+            self.statusBar().showMessage(f"{count} file(s) shown (status overridden by query)")
+        else:
+            self.statusBar().showMessage(f"{count} file(s) shown")
 
         if self._current_entry_id:
             self._load_inspector_for_entry(self._current_entry_id)
@@ -2466,43 +2498,57 @@ class MainWindow(QMainWindow):
         finally:
             conn.close()
 
-        self.insp_title.setText(f"<b>{highlight_html_text(entry.rel_path_display, q)}</b>")
-        prov_text = f"Provenance: {_format_provenance(entry)}  •  Status: {entry.status}"
-        self.insp_provenance.setText(highlight_html_text(prov_text, q))
-        self.insp_desc.setHtml(highlight_html_text(entry.description, q))
+        parsed_q = parse_query(q)
+        self.insp_title.setText(f"<b>{highlight_path_html(entry.rel_path_display, parsed_q)}</b>")
+        prov_html = highlight_html_text(_format_provenance(entry), parsed_q, fields=("prov",))
+        status_html = highlight_html_text(entry.status, parsed_q, fields=("status",))
+        self.insp_provenance.setText(f"Provenance: {prov_html}  •  Status: {status_html}")
+        self.insp_desc.setHtml(highlight_html_text(entry.description, parsed_q, fields=("desc",)))
 
         # Populate editable note without losing focus unnecessarily
         if self.note_edit.toPlainText() != entry.note:
             self.note_edit.setPlainText(entry.note)
         self.save_note_btn.setEnabled(True)
 
-        meta_lines = [
-            f"Entry ID: {entry.entry_id}",
-            f"Extension: {entry.extension}",
-            f"Size: {format_size(entry.size_bytes)}",
-            f"Modified: {format_mtime(entry.mtime_ns)}",
-            f"First Seen: {entry.first_seen_utc}",
-            f"Last Seen: {entry.last_seen_utc}",
-            f"SHA-256: {entry.sha256 or '—'}",
+        src_label = (
+            next((s.label for s in self.cfg.sources if s.source_id == entry.source_id), entry.source_id)
+            if self.cfg
+            else entry.source_id
+        )
+        meta_html_lines = [
+            f"Entry ID: {highlight_html_text(entry.entry_id, parsed_q, fields=())}",
+            f"Source: {highlight_html_text(src_label, parsed_q, fields=('source',))}",
+            f"Extension: {highlight_html_text(entry.extension, parsed_q, fields=('ext',))}",
+            f"Size: {html.escape(format_size(entry.size_bytes))}",
+            f"Modified: {html.escape(format_mtime(entry.mtime_ns))}",
+            f"First Seen: {html.escape(entry.first_seen_utc)}",
+            f"Last Seen: {html.escape(entry.last_seen_utc)}",
+            f"SHA-256: {highlight_html_text(entry.sha256 or '—', parsed_q, fields=('hash',))}",
         ]
         if entry.last_warning:
-            meta_lines.append(f"Warning: {entry.last_warning}")
+            meta_html_lines.append(f"Warning: {html.escape(entry.last_warning)}")
         if entry.ai_last_error:
-            meta_lines.append(f"AI Error: {entry.ai_last_error}")
-        self.insp_meta.setHtml(highlight_html_text("\n".join(meta_lines), q))
+            meta_html_lines.append(f"AI Error: {html.escape(entry.ai_last_error)}")
+        self.insp_meta.setHtml("<br>".join(meta_html_lines))
 
         # Observed History (compact vs expanded with local diffs, zero AI calls)
         self.hist_hdr_lbl.setText(f"<b>Observed History ({len(revs)})</b>")
         shown_revs = revs if self._full_history_expanded else revs[:5]
         hist_blocks: list[str] = []
         for idx, r in enumerate(shown_revs):
-            line = f"<b>{html.escape(r.observed_utc)}</b> — {html.escape(r.event_type)} ({html.escape(r.status)})"
+            ev_html = highlight_html_text(r.event_type, parsed_q, fields=("history",))
+            line = f"<b>{html.escape(r.observed_utc)}</b> — {ev_html} ({html.escape(r.status)})"
             if r.move_from_path and r.move_to_path:
-                line += f" • {highlight_html_text(r.move_from_path, q)} → {highlight_html_text(r.move_to_path, q)}"
+                line += (
+                    f" • {highlight_html_text(r.move_from_path, parsed_q, fields=('history',))}"
+                    f" → {highlight_html_text(r.move_to_path, parsed_q, fields=('history',))}"
+                )
             if r.returned_to_utc:
                 line += f" • Returned to version from {html.escape(r.returned_to_utc)}"
             if r.ai_changes_excerpt:
-                line += "<br><i>Changes:</i> " + highlight_html_text(r.ai_changes_excerpt, q)
+                line += "<br><i>Changes:</i> " + highlight_html_text(
+                    r.ai_changes_excerpt, parsed_q, fields=("history",)
+                )
 
             if self._full_history_expanded and idx + 1 < len(revs):
                 prev_r = revs[idx + 1]
@@ -2536,7 +2582,7 @@ class MainWindow(QMainWindow):
                 f"[Historical] {item['observed_rel_path']} (currently {item['rel_path_display']}, {item['status']})"
             )
         self.insp_related.setHtml(
-            highlight_html_text("\n".join(rel_lines), q)
+            highlight_html_text("\n".join(rel_lines), parsed_q, fields=("path", "name", "status"))
             if rel_lines
             else "<i>No identical content found elsewhere in catalog.</i>"
         )
@@ -2568,6 +2614,8 @@ class MainWindow(QMainWindow):
         finally:
             conn.close()
 
+        # Invalidate cached search docs so note edits are searchable immediately
+        self._search_docs = None
         self.statusBar().showMessage("Note saved (refreshing HTML in background)…", 3000)
         # Debounce HTML rebuild so rapid note edits remain instant
         self._html_debounce.start()

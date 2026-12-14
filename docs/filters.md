@@ -151,25 +151,47 @@ Filters entries by their current catalog lifecycle state:
 
 ### Search Bar
 
-Filters entries across seven fields:
+Both the **Desktop Manager** and the offline **`catalog.html`** viewer share the exact same query parser, matching semantics, relevance scoring, and field-aware highlighting.
 
-- Relative file path (`rel_path_display`)
+#### Searchable Fields
+
+Bare (unqualified) terms search across all of the following fields identically in both Desktop and HTML:
+
+- Relative file path (`rel_path_display`) and filename
+- File extension (`extension`)
 - AI or metadata description (`description`)
 - User catalog note (`note`)
-- AI provenance (`provider / model` or `metadata`)
+- AI provenance (`Provider / model` or `Metadata only`)
 - Entry status (`present`, `missing`, `excluded`, `source_removed`)
 - SHA-256 content hash (`sha256`)
-- Revision history text (historical paths, move paths, event types, prior notes/descriptions, and AI change excerpts)
+- Source label (`source`)
+- Revision history (event types, observed/moved paths, and AI change excerpts; old superseded notes/descriptions are excluded so results stay clean and compact)
 
-#### Desktop Manager Search Behavior
+#### Query Syntax & Operators
 
-Combines two search strategies (`OR`ed together) against `catalog.db`:
+All text matching is **case-insensitive** and **diacritic-insensitive** (e.g., `cafe` matches `Café`), with forgiving live parsing while you type:
 
-1. **SQLite FTS5 prefix search:** Splits alphanumeric/underscore words in your query and requires every word to match as a token prefix (`"word1"* AND "word2"*`), allowing multi-word queries in any order.
-2. **Case-insensitive literal substring match:** Runs a `LIKE %query%` check across the same indexed fields so punctuation, path separators (`sub/file.py`), extensions (`.tar.gz`), and partial SHA-256 hashes match reliably.
+- **Implicit `AND` (space-separated):** `budget 2025` requires both `budget` and `2025` as substrings anywhere in the entry (in any order, even across different fields — e.g. `IMG_20250101_budget.pdf`).
+- **Exact phrase (`"..."`):** `"annual report"` matches that exact substring including spaces.
+- **Exclusion (`-` or uppercase `NOT`):** `-draft`, `-"old copy"`, `-ext:tmp`, or `NOT draft`. Hyphens inside words (such as `gpt-4o-mini`) stay literal.
+- **Alternation (uppercase `OR` or `|`):** `invoice OR receipt` or `pdf | docx`. Lowercase `or`, `not`, and `and` remain normal literal search terms.
+- **Grouping (`( ... )`):** `(invoice OR receipt) 2025 -draft`. Precedence is `NOT` > `AND` > `OR`.
+- **Field qualifiers** (all negatable and combinable with quotes/`OR`, e.g., `path:"tax 2025"` or `-ext:tmp`):
+  - `path:` — relative path
+  - `name:` — filename (basename) only
+  - `ext:` (alias `type:`) — exact normalized extension match (`ext:pdf` and `ext:.pdf` match `.pdf` but not `.pdfx`; `ext:tar.gz` matches compound suffixes; `ext:none` / `ext:<none>` matches extensionless files)
+  - `desc:` (alias `description:`) — AI or metadata description
+  - `note:` — catalog note
+  - `hash:` (alias `sha256:`) — SHA-256 hash
+  - `status:` — lifecycle status (`present`, `missing`, `excluded`, `source_removed`)
+  - `prov:` (alias `provenance:`) — AI provenance / metadata label
+  - `history:` — revision event types, historical/moved paths, and AI change excerpts
+  - `source:` — configured source label
+  - Unknown colon prefixes (such as `12:30` or `C:\docs`) are treated as literal search terms.
+- **`status:` override:** Including a `status:` qualifier in the query (e.g., `status:missing` or `-status:present`) overrides the UI **Status** dropdown automatically while keeping folder/subfolder/extension filters active.
 
-Literal matches of the active search string are highlighted in yellow in the right-hand Inspector pane.
+#### Relevance Column, Sorting & Highlighting
 
-#### Offline HTML Viewer (`catalog.html`) Search Behavior
-
-Performs an instant client-side, case-insensitive substring match against the same fields embedded in `catalog.html`, highlighting matches in the table and details pane and displaying a contextual snippet when a match occurs inside a description, note, or provenance string.
+- **Dynamic Relevance column:** While a search query is active, both the Desktop table and `catalog.html` display a **Relevance** column showing raw weighted points (exact weighted sum across matched fields, with a hover tooltip showing the per-field breakdown). Your existing sort order is preserved by default; click the **Relevance** column header (or choose **Relevance** in `catalog.html`'s Sort dropdown) to rank filename/path matches first.
+- **Clickable column sorting in `catalog.html`:** Clicking any column header (`Path`, `Type`, `Size`, `Modified`, `Status`, or `Relevance`) sorts by that column and toggles ascending/descending, staying synchronized with the Sort dropdown.
+- **Field-aware highlighting & excerpts:** Positive terms and phrases are highlighted in yellow (never negated terms), with field-qualified terms scoped to their target field (`name:` highlights only the filename, `note:` only the note, etc.). In `catalog.html`, matching rows also display contextual excerpts for hits inside descriptions, notes, provenance, or revision history.

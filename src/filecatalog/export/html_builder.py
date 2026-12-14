@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any, Collection, Optional
 from urllib.parse import quote
 
-from filecatalog.config import load_config, provider_display_name
+from filecatalog.config import load_config
 from filecatalog.db.connection import connect
 from filecatalog.db.repository import CatalogRepository, EntryRecord, utc_now_iso
 from filecatalog.paths import atomic_replace, normalize_abs_path
 from filecatalog.scanner.relocation import resolve_all_sources
+from filecatalog.search import build_history_search_text, format_search_provenance
 
 _TEMPLATE_PATH = Path(__file__).with_name("template.html")
 
@@ -38,12 +39,11 @@ def safe_embed_json(data: Any) -> str:
 
 
 def _format_provenance(entry: EntryRecord) -> str:
-    if entry.description_source in ("ai", "reused"):
-        prov = provider_display_name(entry.ai_provider) if entry.ai_provider else None
-        parts = [p for p in (prov, entry.ai_model) if p]
-        tag = " / ".join(parts) if parts else "AI"
-        return f"{tag} (reused)" if entry.description_source == "reused" else tag
-    return "Metadata only"
+    return format_search_provenance(
+        entry.description_source,
+        entry.ai_provider,
+        entry.ai_model,
+    )
 
 
 def _mtime_ns_to_iso(mtime_ns: Optional[int]) -> Optional[str]:
@@ -123,12 +123,7 @@ def build_html_catalog(
                 for r in revs
             ]
 
-            history_search = " ".join(
-                p
-                for r in revs
-                for p in (r.observed_rel_path, r.move_from_path or "", r.move_to_path or "", r.event_type)
-                if p
-            )
+            history_search = build_history_search_text(revs)
 
             root_p = source_roots.get(e.source_id)
             local_path: Optional[str] = None

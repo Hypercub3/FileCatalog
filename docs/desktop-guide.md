@@ -50,6 +50,7 @@ Backed by `CatalogTableModel` (`QAbstractTableModel`), the table displays five s
 | **Size** | Human-readable file size (`B`, `KB`, `MB`, `GB`), right-aligned. |
 | **Modified** | File modification time formatted in UTC (`YYYY-MM-DD HH:MM UTC`). |
 | **Status** | Current lifecycle state: `present`, `missing`, `excluded`, or `source_removed`. |
+| **Relevance** *(while searching)* | Dynamic column shown whenever a search query is active, displaying raw weighted relevance points (hover for per-field breakdown) and sortable by clicking its header. |
 
 - **Multi-select:** Supports `Ctrl+Click` and `Shift+Click` extended row selection.
 - **Double-click:** Opens a `present` file using the default Windows application.
@@ -58,7 +59,7 @@ Backed by `CatalogTableModel` (`QAbstractTableModel`), the table displays five s
 
 ### Right Pane: Inspector
 
-Displays full details for the currently selected file, with literal matches of the active search query highlighted in yellow:
+Displays full details for the currently selected file, with field-aware matches of the active search query (all positive terms and phrases, excluding negated terms) highlighted in yellow:
 
 - **Header & Provenance:** Relative path, status, and description provenance (`Metadata only`, `Provider / model`, or `Provider / model (reused)`), plus any recorded AI error (`ai_last_error`).
 - **Description:** Read-only view of the AI description or metadata placeholder.
