@@ -171,9 +171,9 @@ Bare (unqualified) terms search across all of the following fields identically i
 
 All text matching is **case-insensitive** and **diacritic-insensitive** (e.g., `cafe` matches `Café`), with forgiving live parsing while you type:
 
-- **Implicit `AND` (space-separated):** `budget 2025` requires both `budget` and `2025` as substrings anywhere in the entry (in any order, even across different fields — e.g. `IMG_20250101_budget.pdf`).
-- **Exact phrase (`"..."`):** `"annual report"` matches that exact substring including spaces.
-- **Exclusion (`-` or uppercase `NOT`):** `-draft`, `-"old copy"`, `-ext:tmp`, or `NOT draft`. Hyphens inside words (such as `gpt-4o-mini`) stay literal.
+- **Implicit & explicit `AND`:** Space-separated terms (`budget 2025`) or explicit uppercase `AND` (`budget AND 2025`) require all terms as substrings anywhere in the entry (in any order, even across different fields — e.g. `IMG_20250101_budget.pdf`).
+- **Exact phrase (`"..."`):** `"annual report"` matches that exact substring including spaces (supports `\"` and `\\` escapes; unclosed quotes while typing are parsed forgivingly to end-of-input).
+- **Exclusion (`-` or uppercase `NOT`):** `-draft`, `-"old copy"`, `-ext:tmp`, `-(draft OR tmp)`, or `NOT draft`. Hyphens inside words (such as `gpt-4o-mini`) stay literal, and dangling `-` or empty qualifiers (such as trailing `ext:`) while typing are ignored gracefully. Exclusion-only queries (e.g., `-draft`) match all entries not matching the excluded term and score `0 pts — exclusion filter match`.
 - **Alternation (uppercase `OR` or `|`):** `invoice OR receipt` or `pdf | docx`. Lowercase `or`, `not`, and `and` remain normal literal search terms.
 - **Grouping (`( ... )`):** `(invoice OR receipt) 2025 -draft`. Precedence is `NOT` > `AND` > `OR`.
 - **Field qualifiers** (all negatable and combinable with quotes/`OR`, e.g., `path:"tax 2025"` or `-ext:tmp`):
@@ -192,6 +192,22 @@ All text matching is **case-insensitive** and **diacritic-insensitive** (e.g., `
 
 #### Relevance Column, Sorting & Highlighting
 
-- **Dynamic Relevance column:** While a search query is active, both the Desktop table and `catalog.html` display a **Relevance** column showing raw weighted points (exact weighted sum across matched fields, with a hover tooltip showing the per-field breakdown). Your existing sort order is preserved by default; click the **Relevance** column header (or choose **Relevance** in `catalog.html`'s Sort dropdown) to rank filename/path matches first.
+- **Dynamic Relevance column:** While a search query is active, both the Desktop table and `catalog.html` display a **Relevance** column showing raw weighted points (exact weighted sum across matched fields, with a hover tooltip showing the per-field breakdown). Your existing sort order is preserved by default; click the **Relevance** column header (or choose **Relevance** in `catalog.html`'s Sort dropdown) to rank higher-weighted filename/path matches first.
 - **Clickable column sorting in `catalog.html`:** Clicking any column header (`Path`, `Type`, `Size`, `Modified`, `Status`, or `Relevance`) sorts by that column and toggles ascending/descending, staying synchronized with the Sort dropdown.
 - **Field-aware highlighting & excerpts:** Positive terms and phrases are highlighted in yellow (never negated terms), with field-qualified terms scoped to their target field (`name:` highlights only the filename, `note:` only the note, etc.). In `catalog.html`, matching rows also display contextual excerpts for hits inside descriptions, notes, provenance, or revision history.
+
+##### Relevance Scoring Weights
+
+Each unique positive term in a query contributes points for every field it matches (bare terms score across all matched fields; field-qualified terms score only their target field):
+
+| Field / Bonus | Points | Notes |
+| --- | --- | --- |
+| **Filename (`name`)** | `+12` | Base match in basename; adds `+6` for an exact filename or stem match, or `+3` for a word-boundary match. |
+| **Folder / Relative Path (`path`)** | `+8` | Bare terms match directory path or multi-segment `a/b` paths; `path:` also adds `+4` Name bonus when the filename matches. |
+| **Catalog Note (`note`)** | `+7` | Matches inside `entries.note`. |
+| **Description (`desc`)** | `+5` | Matches inside AI or metadata description. |
+| **Extension, Source, Status, Provenance, Hash** | `+4` each | `ext:` uses exact normalized extension matching. |
+| **Revision History (`history`)** | `+2` | Matches event types, observed/moved paths, or AI change excerpts. |
+| **Quoted Phrase Bonus** | `+2` | Added once per matching quoted multi-word phrase (containing a space). |
+
+Exclusion-only queries (no positive terms) always score `0 pts` (`0 pts — exclusion filter match`).

@@ -93,7 +93,7 @@ Opened with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA
 | `scan_sources` | Tracks `last_full_scan_utc`, `completed_cleanly` (`0` or `1`), and `root_fingerprint` (SHA-256 of case-folded root path) per `source_id`. |
 | `move_reviews` | Pending, linked, or suppressed (`keep_separate`) move candidates (`kind`: `current`, `historical`, `ntfs_id`; unique on `(orig_entry_id, dest_entry_id, kind)`). |
 | `move_journal` | Transactional undo log storing `linked_utc`, `kind` (`auto`, `review_current`, `review_historical`, `ntfs_id`), `approved`, `orig_entry_id`, `dest_entry_id`, full `orig_snapshot_json`, optional `dest_snapshot_json`, and `transferred_rev_ids`. |
-| `entries_fts` | FTS5 virtual table (`tokenize = 'unicode61 remove_diacritics 2'`) indexing `rel_path_display`, `description`, `note`, `ai_provenance`, `status`, `sha256`, and aggregated `history_text` (with `entry_id UNINDEXED`). Raw `current_sample`/`prior_sample` are deliberately excluded. |
+| `entries_fts` | FTS5 virtual table (`tokenize = 'unicode61 remove_diacritics 2'`) indexing `rel_path_display`, `description`, `note`, `ai_provenance`, `status`, `sha256`, and compact `history_text` (built by `build_history_search_text()` from event types, observed/moved paths, and AI change excerpts—excluding superseded notes/descriptions, with `entry_id UNINDEXED`). Raw `current_sample`/`prior_sample` are deliberately excluded. |
 
 ---
 
@@ -103,7 +103,7 @@ FileCatalog exports curated catalog data in multiple formats—raw extracted tex
 
 | Format | Trigger | Details |
 | --- | --- | --- |
-| **Offline HTML (`catalog.html`)** | Automatic after scans, **Catalog → Export HTML Now**, `FileCatalog.exe export`, or **Export Selected → Offline HTML Report** | Single self-contained HTML file with embedded CSS/JS and XSS-escaped JSON payload (`schema_version`, `title`, `generated_utc`, `sources`, `entries`, deduplicated `related` hash map). Links to present files use relative URLs when on the same volume, falling back to `file:///` URIs. |
+| **Offline HTML (`catalog.html`)** | Automatic after scans, **Catalog → Export HTML Now**, `FileCatalog.exe export`, or **Export Selected → Offline HTML Report** | Single self-contained HTML file with embedded CSS/JS, XSS-escaped JSON payload (`schema_version`, `title`, `generated_utc`, `sources`, `entries`, deduplicated `related` hash map), and full Desktop search parity (boolean/field-qualified parser, dynamic **Relevance** column, clickable column sorting, and field-aware highlighting/excerpts). Links to present files use relative URLs when on the same volume, falling back to `file:///` URIs. |
 | **CSV (`.csv`)** | Context menu **Export Selected / Export Folder / Export Source** | UTF-8 with BOM (`utf-8-sig`) for clean Excel opening. Columns: `entry_id`, `source_label`, `rel_path_display`, `full_path`, `extension`, `status`, `size_bytes`, `mtime_utc`, `first_seen_utc`, `last_seen_utc`, `sha256`, `provenance`, `description`, `note`. |
 | **JSON (`.json`)** | Context menu **Export Selected / Export Folder / Export Source** | Structured UTF-8 JSON with `schema_version: 1`, `catalog_title`, `exported_utc`, `entry_count`, and `entries[]` using the same curated fields as CSV. |
 | **Markdown Summary** | Context menu **Copy → Markdown Summary** | GitHub-Flavored Markdown table (`Path`, `Type`, `Size`, `Status`, `Description`, `Note`, plus `Source` in multi-source catalogs) with pipes and newlines escaped. |

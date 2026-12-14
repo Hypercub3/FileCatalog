@@ -19,9 +19,9 @@ FileCatalog combines a **PySide6 (Qt 6) desktop manager**, a **portable offline 
 ## Key Features
 
 - **Multi-Source Incremental Scanning**
-  - Three-phase pipeline (*Inspect -> AI Enrichment -> Atomic SQLite Commit*) with cancellation support and advisory `.scan.lock` protection.
+  - Three-phase pipeline (*Inspect & Hash -> Up-Front SQLite Commit -> Incremental AI Enrichment*) with cancellation support and advisory `.scan.lock` protection—newly discovered files appear immediately and completed AI descriptions survive cancellation.
   - Fast-path metadata checks (size, mtime, NTFS File ID) with optional `--deep` full SHA-256 hashing.
-  - Configurable inclusion/exclusion rules (extensions, excluded directories, glob patterns, recursion depth) and Windows `\\?\` long-path support.
+  - Configurable inclusion/exclusion rules (extensions, compound suffixes, `<none>` extensionless files, excluded directories, glob patterns, recursion depth) and Windows `\\?\` long-path support.
   - Automatic relocation detection and guided source reconnection when folders or catalogs move.
 - **Move & Rename Tracking with Undo**
   - Detects moved or renamed files via SHA-256 content hashes and same-volume NTFS File IDs (including across sources).
@@ -35,14 +35,29 @@ FileCatalog combines a **PySide6 (Qt 6) desktop manager**, a **portable offline 
     - Images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff`, via `Pillow`)
   - Optional description reuse for identical content hashes matching the same settings fingerprint.
   - Per-user prompt library and prompt-injection hardening.
-- **Full-Text Search & Desktop UI**
-  - SQLite WAL database with FTS5 full-text search across paths, descriptions, notes, provenance, status, hashes, and revision history.
-  - Three-pane Qt 6 interface (folder tree, virtualized sortable/filterable table, and inspector panel) that automatically follows Windows light/dark themes.
+- **Unified Search & Desktop UI**
+  - SQLite WAL database with FTS5 full-text search plus a shared boolean/field-qualified query engine (`"..."` phrases, `OR` / `|`, `-` / `NOT`, `( ... )` grouping, and `path:`, `name:`, `ext:`, `desc:`, `note:`, `hash:`, `status:`, `prov:`, `history:`, `source:` prefixes) with case- and diacritic-insensitive matching, `status:` filter override, dynamic **Relevance** column with per-field scoring tooltips, and field-aware yellow highlighting.
+  - Three-pane Qt 6 interface (folder tree, virtualized natural-sorted table, and inspector panel) with automatic Windows light/dark theme following, persistent **Recent Catalogs** dropdown, and scope-aware file-table and folder-tree context menus (batch notes, quick exclusions, Markdown/TSV copy, CSV/JSON/HTML selection export, and database purge of non-present entries).
 - **Self-Contained Offline HTML Export**
-  - Generates a single, XSS-hardened `catalog.html` with embedded CSS/JS for browsing, filtering, and inspecting revision history in any browser without running FileCatalog.
+  - Generates a single, XSS-hardened `catalog.html` with embedded CSS/JS and 100% search parity with the Desktop Manager—supporting the same boolean/field-qualified query parser, dynamic **Relevance** column, clickable column sorting, field-aware highlighting with contextual excerpts, and revision history inspection in any browser without running FileCatalog.
 - **Background Watcher & System Tray**
   - Periodic scanning in a dedicated watcher window or minimized to the Windows system tray (`--tray`), with Pause/Resume and Update Now controls.
   - Can generate lightweight `watch-catalog.cmd` or `Watch FileCatalog.lnk` launchers inside any catalog folder.
+
+---
+
+## Documentation
+
+Full user and developer guides live in [`docs/`](docs/README.md):
+
+- **[Getting Started](docs/getting-started.md)** — Installation, standalone executables, first catalog, and offline HTML viewer
+- **[Desktop Manager Guide](docs/desktop-guide.md)** — Three-pane layout, menus, context menus, batch notes, and source reconnection
+- **[File Filters & Search Guide](docs/filters.md)** — Scan-time rules, browse-time filters, search query syntax, and relevance scoring
+- **[AI Enrichment & Providers](docs/ai-enrichment.md)** — OpenRouter, OpenAI, Anthropic, Google Gemini, DPAPI keys, extractors, prompts, and reuse
+- **[Move Tracking, Revisions & Undo](docs/moves-and-history.md)** — Lifecycle states, NTFS File ID & SHA-256 moves, historical matching, and chained undo
+- **[CLI & Background Watcher](docs/cli-and-watcher.md)** — `scan`, `watch --tray`, `export`, exit codes, and Task Scheduler automation
+- **[Configuration, Storage & Exports](docs/configuration-and-storage.md)** — `catalog.json`, `%LOCALAPPDATA%\FileCatalog`, SQLite schema, and export formats
+- **[Architecture & Development](docs/architecture-and-development.md)** — Module layout, three-phase scan pipeline, Windows safety invariants, tests, and PyInstaller builds
 
 ---
 
@@ -176,7 +191,7 @@ Use `build.ps1` to run the full test suite, generate the offline `sample_catalog
 .\.venv\Scripts\pytest.exe -v
 ```
 
-The test suite covers storage/path handling, scanning, move detection and undo, extractors and mocked AI providers (`respx`), HTML export, CLI/watcher behavior, and PySide6 UI smoke tests (`pytest-qt`).
+The test suite covers storage/path handling, scanning, unified search and relevance scoring, move detection and undo, extractors and mocked AI providers (`respx`), HTML and selection exports, CLI/watcher behavior, and PySide6 UI/context-menu tests (`pytest-qt`).
 
 ---
 
@@ -187,20 +202,24 @@ FileCatalog/
 ├── main.py                         # Top-level entry point (PyInstaller & CLI)
 ├── pyproject.toml                  # Project metadata, dependencies, and entry points
 ├── build.ps1                       # Test, sample catalog, PyInstaller build, and smoke-test script
-├── FileCatalog.spec                # PyInstaller specification
+├── FileCatalog.spec                # PyInstaller specification (FileCatalog.exe & FileCatalogW.exe)
 ├── FILECATALOG_BUILD_SPEC.md       # Detailed architectural & implementation specification
+├── CHANGELOG.md                    # Release changelog
+├── SYNC.md                         # Maintenance and release sync workflow
 ├── Launch FileCatalog.vbs          # Silent Windows GUI launcher
 ├── Launch FileCatalog.bat          # Batch GUI launcher
+├── docs/                           # User and developer documentation guides
 ├── sample_catalog/                 # Offline sample catalog generated during builds
 ├── src/filecatalog/
 │   ├── cli.py                      # Unified CLI router & watcher launcher helper
 │   ├── config.py                   # catalog.json schema, validation, and atomic save
-│   ├── paths.py                    # Windows \\?\ long paths, NTFS File IDs, overlap & symlink guards
+│   ├── paths.py                    # Windows \\?\ long paths, NTFS File IDs, overlap, symlink & natural sort
+│   ├── search.py                   # Unified boolean/field-qualified search parser, relevance scorer & highlighter
 │   ├── db/                         # SQLite WAL connection, schema.sql (FTS5), and repository
 │   ├── scanner/                    # 3-phase scan engine, walker, rules, lock, relocation
 │   ├── ai/                         # Extractors, prompts, DPAPI secrets, fingerprinting, provider adapters
 │   ├── moves/                      # Move detection, historical matching, and undo transactions
-│   ├── export/                     # Offline HTML builder & embedded viewer template
-│   └── ui/                         # PySide6 main window, models, workers, watcher, dialogs, theme
+│   ├── export/                     # Offline HTML builder, selection exporters (CSV/JSON/MD/TSV/HTML) & template
+│   └── ui/                         # PySide6 main window, models, workers, watcher, dialogs, theme, icon assets
 └── tests/                          # Automated pytest suite
 ```

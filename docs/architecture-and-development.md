@@ -12,6 +12,7 @@ src/filecatalog/
 ├── cli.py                      # Unified CLI router, stdio guards, console hiding, watcher launcher
 ├── config.py                   # catalog.json dataclasses, validation, atomic JSON writer
 ├── paths.py                    # \\?\ long paths, NTFS File IDs, symlink/junction guards, natural sort
+├── search.py                   # Unified boolean/field-qualified query parser, relevance scorer & highlighter
 ├── db/
 │   ├── schema.sql              # SQLite WAL + FTS5 schema
 │   ├── connection.py           # Connection factory and BEGIN IMMEDIATE transaction manager
@@ -41,10 +42,10 @@ src/filecatalog/
 ├── export/
 │   ├── html_builder.py         # Atomic XSS-hardened catalog.html generator
 │   ├── selection_export.py     # Markdown, TSV, CSV, JSON, and filtered HTML selection exporters
-│   └── template.html           # Embedded offline HTML/CSS/JS viewer template
+│   └── template.html           # Embedded offline HTML/CSS/JS viewer with search.py parity & column sorting
 └── ui/
-    ├── theme.py                # Fusion style + Windows light/dark palette auto-following
-    ├── models.py               # Virtualized CatalogTableModel (filtering + natural sort)
+    ├── theme.py                # Fusion style + Windows light/dark palette auto-following + app icon loader
+    ├── models.py               # Virtualized CatalogTableModel (filtering, natural sort, dynamic Relevance column)
     ├── workers.py              # QThread workers (ScanWorker, HistoricalMatchWorker, ModelDiscoveryWorker)
     ├── main_window.py          # 3-pane Desktop Manager, menus, context menus, inspector, MRU
     ├── watcher_window.py       # Compact watcher window + QSystemTrayIcon + watcher-state.json
@@ -101,11 +102,10 @@ Cancellation (`threading.Event`) is checked between directories, between 256 KB 
 - **NTFS File IDs:** `get_ntfs_file_id()` opens files with `FILE_READ_ATTRIBUTES` and full sharing (`FILE_SHARE_READ | WRITE | DELETE`) via `CreateFileW` + `GetFileInformationByHandle` to extract `(dwVolumeSerialNumber, 64-bit FileIndex)` without locking source files.
 - **Transient Lock Retries:** `atomic_replace()` retries `os.replace()` up to 8 times with linear backoff when Windows reports sharing/permission errors (`winerror` `5`, `32`, `33`) caused by Dropbox, OneDrive, or antivirus scanners.
 
-### Offline HTML XSS Hardening (`export/html_builder.py`)
+### Offline HTML XSS Hardening & Search Parity (`search.py`, `export/html_builder.py`, `template.html`)
 
-- Page titles are escaped with `html.escape(page_title, quote=True)`.
-- Embedded catalog JSON is serialized via `safe_embed_json()`, escaping `&` (`\u0026`), `<` (`\u003c`), `>` (`\u003e`), U+2028, and U+2029 so untrusted filenames, notes, or AI outputs cannot break out of `<script type="application/json">`.
-- Client-side rendering in `template.html` constructs DOM nodes with text content rather than raw HTML interpolation.
+- **Desktop / HTML Search Parity:** `src/filecatalog/search.py` implements the forgiving boolean/field-qualified parser, diacritic-insensitive matcher, raw-point relevance scorer, and field-aware highlighter used by `CatalogRepository` and `MainWindow`. The client-side JavaScript engine embedded in `template.html` mirrors the exact same tokenizer, AST precedence (`NOT` > `AND` > `OR`), field aliases, `status:` override, relevance weights, and `build_history_search_text()` compact history indexing.
+- **XSS Hardening:** Page titles are escaped with `html.escape(page_title, quote=True)`. Embedded catalog JSON is serialized via `safe_embed_json()`, escaping `&` (`\u0026`), `<` (`\u003c`), `>` (`\u003e`), U+2028, and U+2029 so untrusted filenames, notes, or AI outputs cannot break out of `<script type="application/json">`. Client-side rendering in `template.html` constructs DOM nodes with `textContent` rather than raw HTML interpolation.
 
 ---
 
@@ -124,16 +124,17 @@ python -m venv .venv
 | Test File | Scope |
 | --- | --- |
 | `test_storage_and_paths.py` | `catalog.json` validation, atomic writes, `\\?\` paths, symlink guards, SQLite schema, FTS5 search. |
+| `test_search.py` | Unified search parser, boolean/field-qualified evaluation, diacritic normalization, relevance scoring, Desktop/HTML parity, dynamic Relevance column, and `status:` override. |
 | `test_scanner.py` | Rules, compound suffixes, fast-path vs deep hashing, relocation, `.scan.lock`, `update_selected`. |
 | `test_moves_and_undo.py` | NTFS File ID & SHA-256 move detection, review linking, historical search, chained undo, `keep_separate`. |
-| `test_extractors_and_ai.py` | Bounded extractors, DPAPI secrets, settings fingerprint, prompt library, mocked HTTP provider adapters (`respx`). |
+| `test_extractors_and_ai.py` | Bounded extractors, DPAPI secrets, settings fingerprint, prompt library, mocked HTTP provider adapters (`respx`), upfront commit + incremental AI persistence. |
 | `test_html_export.py` | `catalog.html` generation, XSS escaping, selection exports (CSV/JSON/Markdown/TSV/HTML). |
 | `test_cli_and_watcher.py` | CLI argument parsing, exit codes, JSON output, watcher state & launcher generation. |
-| `test_ui_smoke.py` | PySide6 main window, dialogs, recent catalogs MRU, model combobox filtering (`pytest-qt`). |
+| `test_ui_smoke.py` | PySide6 main window, dialogs, recent catalogs MRU, natural numeric sorting, model combobox filtering (`pytest-qt`). |
 | `test_context_menu.py` | Table multi-select context menu actions, batch notes, exclusions, database purge. |
 | `test_folder_context_menu.py` | Folder tree context menu actions across All Folders, Source, and Subfolder scopes. |
 
-> **Tip:** Tests isolate per-user state using the `FILECATALOG_DATA_DIR` environment variable so they never overwrite your real DPAPI keys, prompt library, or recent catalogs.
+> **Tip:** Tests isolate per-user state using the `FILECATALOG_DATA_DIR` environment variable so they never overwrite your real DPAPI keys, prompt library, or recent catalogs. On Windows, if `%TEMP%\pytest-of-<user>` has permission issues, pass `--basetemp="$env:TEMP\filecatalog_pytest"` (as `build.ps1` does).
 
 ---
 

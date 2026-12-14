@@ -41,7 +41,7 @@ Displays **All Folders**, each configured source root (in the order set in **Man
 
 ### Center Pane: Virtualized File Table
 
-Backed by `CatalogTableModel` (`QAbstractTableModel`), the table displays five sortable columns:
+Backed by `CatalogTableModel` (`QAbstractTableModel`), the table displays five default sortable columns (plus a dynamic sixth **Relevance** column whenever a search query is active):
 
 | Column | Details |
 | --- | --- |
@@ -55,7 +55,8 @@ Backed by `CatalogTableModel` (`QAbstractTableModel`), the table displays five s
 - **Multi-select:** Supports `Ctrl+Click` and `Shift+Click` extended row selection.
 - **Double-click:** Opens a `present` file using the default Windows application.
 - **Column auto-fit:** Double-click any column header divider to resize that column to its contents.
-- **Tooltips:** Hovering over a row shows its full relative path and any `last_warning` recorded during scanning.
+- **Tooltips:** Hovering over a row shows its full relative path and any `last_warning` recorded during scanning (and hovering over the **Relevance** cell shows the per-field score breakdown).
+- **Search & Filter Strip:** Supports case- and diacritic-insensitive multi-term queries (`"phrase"`, `OR`/`|`, `-`/`NOT`, `(group)`, and field prefixes like `ext:pdf`, `path:`, `name:`, `note:`, `status:`). Including a `status:` qualifier automatically overrides the **Status** dropdown while keeping folder, subfolder, and extension filters active. See [File Filters Guide — Search Bar](filters.md#search-bar) for the full syntax and relevance scoring weights.
 
 ### Right Pane: Inspector
 
